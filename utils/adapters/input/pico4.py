@@ -427,6 +427,7 @@ class Pico4:
         self._right_hand: Optional[np.ndarray] = None
         self._left_wrist_pose: Optional[np.ndarray] = None
         self._right_wrist_pose: Optional[np.ndarray] = None
+        self._wrist_received_at = {'left': 0.0, 'right': 0.0}
         self._left_joints: Optional[np.ndarray] = None
         self._right_joints: Optional[np.ndarray] = None
         self._head_pose: Optional[np.ndarray] = None
@@ -453,22 +454,25 @@ class Pico4:
                           left_joints, right_joints, head_pose,
                           left_controller=None, right_controller=None) -> None:
         with self._lock:
+            received_at = time.monotonic()
             if left is not None:
                 self._left_hand = left
                 self._left_wrist_pose = left_wrist
+                self._wrist_received_at['left'] = received_at
                 self._left_joints = left_joints
             if right is not None:
                 self._right_hand = right
                 self._right_wrist_pose = right_wrist
+                self._wrist_received_at['right'] = received_at
                 self._right_joints = right_joints
             if head_pose is not None:
                 self._head_pose = head_pose
             if left_controller is not None:
-                self._left_controller = dict(left_controller)
+                self._left_controller = dict(left_controller, received_at=received_at)
             if right_controller is not None:
-                self._right_controller = dict(right_controller)
+                self._right_controller = dict(right_controller, received_at=received_at)
             if left is not None or right is not None or left_controller is not None or right_controller is not None:
-                self._last_update = time.monotonic()
+                self._last_update = received_at
 
     def _parse_tracking(self, payload):
         return _parse_tracking_json(payload, wrist_joint_index=self._wrist_joint_index)
@@ -496,16 +500,21 @@ class Pico4:
         side: str = "right",
     ) -> Optional[tuple[tuple[float, float, float], tuple[float, float, float, float]]]:
         """Return wrist pose converted to the robot frame."""
+        return self.get_wrist_sample(side)[0]
+
+    def get_wrist_sample(self, side: str = "right"):
+        """Read the cached pose and its original local receive time atomically."""
         with self._lock:
             pose = self._right_wrist_pose if side == "right" else self._left_wrist_pose
             if pose is None:
-                return None
+                return None, None
             pose = pose.copy()
+            received_at = self._wrist_received_at[side]
         if pose.shape[0] < 7 or np.allclose(pose[:3], 0.0):
-            return None
+            return None, None
         pico_pos = np.asarray(pose[:3], dtype=np.float64)
         pico_quat = np.asarray(pose[3:7], dtype=np.float64)
-        return transform_pico4_to_robot_pose(pico_pos, pico_quat)
+        return transform_pico4_to_robot_pose(pico_pos, pico_quat), received_at
 
     def get_pinch_distance(self, side: str = "right") -> Optional[float]:
         """Return thumb-index pinch distance in meters."""

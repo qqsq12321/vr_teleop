@@ -90,6 +90,7 @@
                         <body name="gripper_base-LEFT">
                           <inertial pos="4.89594e-06 -2.79262e-05 0.0336306" quat="0.501557 0.498454 -0.501868 0.49811" mass="0.537306" diaginertia="0.000331951 0.000255068 0.000136088" />
                           <geom type="mesh" rgba="0.752941 0.752941 0.752941 1" mesh="gripper_base" class="cvte/visual" />
+                          <body name="gripper_tcp-LEFT" pos="0.0012 0 0.1273" />
                           <body name="gripper_right-LEFT" pos="0.0012 -0.0217 0.081" quat="0.707105 0.707108 0 0">
                             <inertial pos="-0.0012 -0.00680178 -0.0082819" quat="0.526835 0.47164 -0.47164 0.526835" mass="0.0836749" diaginertia="1.83701e-05 1.28447e-05 9.25539e-06" />
                             <joint name="gripper_right_joint-LEFT" pos="0 0 0" axis="0 0 1" type="slide" range="0 0.037" actuatorfrcrange="-27 27" />
@@ -142,6 +143,7 @@
                         <body name="gripper_base-RIGHT">
                           <inertial pos="4.89594e-06 -2.79262e-05 0.0336306" quat="0.501557 0.498454 -0.501868 0.49811" mass="0.537306" diaginertia="0.000331951 0.000255068 0.000136088" />
                           <geom type="mesh" rgba="0.752941 0.752941 0.752941 1" mesh="gripper_base" class="cvte/visual" />
+                          <body name="gripper_tcp-RIGHT" pos="0.0012 0 0.1273" />
                           <body name="gripper_right-RIGHT" pos="0.0012 -0.0217 0.081" quat="0.707105 0.707108 0 0">
                             <inertial pos="-0.0012 -0.00680178 -0.0082819" quat="0.526835 0.47164 -0.47164 0.526835" mass="0.0836749" diaginertia="1.83701e-05 1.28447e-05 9.25539e-06" />
                             <joint name="gripper_right_joint-RIGHT" pos="0 0 0" axis="0 0 1" type="slide" range="0 0.037" actuatorfrcrange="-27 27" />

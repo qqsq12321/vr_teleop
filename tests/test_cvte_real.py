@@ -24,7 +24,8 @@ LIMITS = {
     "left": (np.radians([-160, -15, -160, -120, -160, -90, -90]), np.radians([160, 180, 160, 120, 160, 90, 90])),
     "right": (np.radians([-160, -180, -160, -120, -160, -90, -90]), np.radians([160, 15, 160, 120, 160, 90, 90])),
 }
-MOTION_CALLS = {"set_ready", "track_left_joint", "track_right_joint", "move_left_joint", "move_right_joint", "task_stop"}
+MOTION_CALLS = {"set_ready", "track_left_joint", "track_right_joint", "track_left_pose", "track_right_pose",
+                "move_left_joint", "move_right_joint", "task_stop"}
 
 
 class FakeDualBot:
@@ -38,6 +39,8 @@ class FakeDualBot:
         self.fsm_state = "IDLE"
         self.state = 0
         self.q = {side: np.array(start_q if start_q is not None else SPEC.arm_home_qpos(side)) for side in ("left", "right")}
+        self.cart = {side: np.array([0.3, 0.2 if side == "left" else -0.2, -0.3, 0.0, 0.0, 0.0, 1.0])
+                     for side in ("left", "right")}
         self.joint_cbks = {}
         self.error_cbks = {}
         self._stop = threading.Event()
@@ -106,11 +109,16 @@ def _add_side_methods(side):
                 "fsm_state": self.fsm_state, "speed_percentage": 50}
 
     def cart_pose(self):
-        return [0.3, 0.2, -0.3, 0.0, 0.0, 0.0, 1.0]
+        return self.cart[side].tolist()
 
     def track(self, targets, eeff_pos=-1):
         self._record(f"track_{side}_joint", list(targets), eeff_pos)
         self.q[side] = np.array(targets)
+        return 1
+
+    def track_pose(self, targets, eeff_pos=-1):
+        self._record(f"track_{side}_pose", list(targets), eeff_pos)
+        self.cart[side] = np.array(targets)
         return 1
 
     def move(self, target_pos, desire_time=-1, is_sync=True):
@@ -129,6 +137,7 @@ def _add_side_methods(side):
         (f"get_{side}_status", status),
         (f"get_{side}_cart_pose", cart_pose),
         (f"track_{side}_joint", track),
+        (f"track_{side}_pose", track_pose),
         (f"move_{side}_joint", move),
     ):
         setattr(FakeDualBot, name, fn)
@@ -209,6 +218,18 @@ def test_unselected_arm_is_never_commanded(model):
         output.send_joints("right", SPEC.arm_home_qpos("right"))
     assert not any(name == "track_right_joint" for name, _ in bot.calls)
 
+def test_send_pose_uses_the_sdk_pose_tracking_api(model):
+    output, bot = _output(model, sides=("left",))
+    output.enable_motion()
+    target = np.array([0.31, 0.2, -0.3, 0.0, 0.0, 0.0, 2.0])
+    sent = output.send_pose("left", target, gripper_m=0.02)
+    np.testing.assert_allclose(sent[3:], [0.0, 0.0, 0.0, 1.0])
+    name, (targets, eeff) = bot.calls[-1]
+    assert name == "track_left_pose"
+    assert targets == pytest.approx([0.31, 0.2, -0.3, 0.0, 0.0, 0.0, 1.0])
+    assert eeff == pytest.approx(0.02)
+    assert output.last_command("left") is None
+
 
 def test_stale_feedback_raises(model):
     clock = FakeClock()
@@ -277,7 +298,8 @@ class FakeInput:
         for arm in (left_arm, right_arm):
             arm.update_from_pose((0.001 * self.frame, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
             arm.update_hand_from_pinch(0.10)
-        return InputPollResult(saw_valid_data=True)
+        now = time.monotonic()
+        return InputPollResult(saw_valid_data=True, wrist_received_at={"left": now, "right": now})
 
     def close(self):
         pass
@@ -304,7 +326,7 @@ def test_runner_read_only_sends_nothing():
 
 
 def test_runner_commands_only_the_selected_arm_with_the_gripper():
-    bot = _run(["--arm", "left", "--duration", "0.4"])
+    bot = _run(["--arm", "left", "--control-space", "joint", "--duration", "0.4"])
     names = [name for name, _ in bot.calls]
     assert names[0] == "set_ready"
     tracks = [args for name, args in bot.calls if name == "track_left_joint"]
@@ -313,6 +335,24 @@ def test_runner_commands_only_the_selected_arm_with_the_gripper():
     # Pinch 0.10 m = fully open; the gripper moves with the arm command.
     assert tracks[-1][1] == pytest.approx(0.077)
     assert names[-2:] == ["task_stop", "disconnect"]
+
+def test_runner_defaults_to_joint_tracking():
+    bot = _run(["--arm", "left", "--duration", "0.4"])
+    names = {name for name, _ in bot.calls}
+    assert "track_left_joint" in names
+    assert "track_left_pose" not in names
+
+
+def test_runner_pose_tracking_does_not_run_local_ik(monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("pose mode must not run local IK")
+    monkeypatch.setattr(runner.TeleopArmController, "solve_ik", fail)
+    bot = _run(["--arm", "left", "--control-space", "pose", "--duration", "0.4"])
+    tracks = [args for name, args in bot.calls if name == "track_left_pose"]
+    assert tracks
+    assert tracks[0][0][:3] == pytest.approx([0.3, 0.2, -0.3], abs=1e-6)
+    assert tracks[-1][0][0] > tracks[0][0][0]
+    assert tracks[-1][1] == pytest.approx(0.077)
 
 
 def test_runner_follows_hand_translation(monkeypatch):
@@ -350,9 +390,9 @@ def test_runner_home_ramps_smoothly_from_the_measured_zero_pose():
     assert names[-2:] == ["task_stop", "disconnect"]
 
 
-def test_runner_rejects_home_in_read_only():
+def test_runner_rejects_home_only_in_read_only():
     with pytest.raises(SystemExit):
-        runner._parse_args(["--read-only", "--home"])
+        runner._parse_args(["--read-only", "--home-only"])
 
 
 def test_adapter_calls_match_the_installed_carm_sdk():
@@ -366,7 +406,7 @@ def test_adapter_calls_match_the_installed_carm_sdk():
                  (f"get_{side}_config", 0), (f"get_{side}_eeff_config", 0), (f"get_{side}_status", 0),
                  (f"get_{side}_cart_pose", 0), (f"get_{side}_eeff_type", 0),
                  (f"get_{side}_eeff_connect", 0), (f"get_{side}_eeff_dof", 0),
-                 (f"track_{side}_joint", 2)]
+                 (f"track_{side}_joint", 2), (f"track_{side}_pose", 2)]
     for name, nargs in used:
         method = getattr(bot_cls, name, None)
         assert method is not None, f"carm.CArmDualBot.{name} is missing"
@@ -374,3 +414,52 @@ def test_adapter_calls_match_the_installed_carm_sdk():
     # The joint callback is invoked as cbk(t, pos, vel, tau).
     source = inspect.getsource(carm.CArmSingleCol._dispatch_joint)
     assert "reality.get(\"pose\"" in source
+
+
+@pytest.mark.parametrize("space", ["pose", "joint"])
+def test_runner_drives_sharpa_hands_and_both_arms(monkeypatch, space):
+    from utils.adapters.output.sharpa_real import WAVE_JOINT_NAMES, sdk_positions
+
+    sent = []
+
+    class FakeSharpa:
+        def __init__(self, side, **_kwargs):
+            self.side = side
+
+        def send_hand_qpos(self, qpos, joint_names):
+            sent.append((self.side, sdk_positions(qpos, joint_names)))
+
+        def close(self):
+            pass
+
+    class HandInput(FakeInput):
+        def poll_arms(self, left_arm, right_arm, converter, *, allow_stop_gesture=False):
+            result = super().poll_arms(left_arm, right_arm, converter)
+            for arm in (left_arm, right_arm):
+                arm.latest_hand_qpos = np.arange(22, dtype=np.float64) * 0.01
+            return result
+
+    monkeypatch.setattr(runner, "SharpaWaveRealOutput", FakeSharpa)
+    bots = []
+
+    def factory(ip, **kwargs):
+        def make_bot(address):
+            bots.append(FakeDualBot(address, push_thread=True))
+            return bots[-1]
+
+        return CVTERealOutput(ip, factory=make_bot, **kwargs)
+
+    args = runner._parse_args(["--hand", "sharpa", "--control-space", space, "--duration", "0.3"])
+    try:
+        assert runner.run(args, output_factory=factory, input_factory=HandInput) == 0
+    finally:
+        runner._SPEC = runner._SPECS["gripper"]
+    names = {name for name, _ in bots[0].calls}
+    assert {f"track_left_{space}", f"track_right_{space}"} <= names
+    assert {side for side, _ in sent} == {"left", "right"}
+    # AnyDex order (index, middle, pinky, ring, thumb) -> SDK order (thumb first).
+    positions = dict(zip(WAVE_JOINT_NAMES, sent[-1][1]))
+    assert positions["index_MCP_FE"] == pytest.approx(0.0)
+    assert positions["thumb_CMC_FE"] == pytest.approx(0.17)
+    assert positions["thumb_DIP"] == pytest.approx(0.21)
+    assert positions["pinky_CMC_FE"] == pytest.approx(0.08)

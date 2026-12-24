@@ -44,6 +44,18 @@ def _joints(value, what="joint vector") -> np.ndarray:
     return q
 
 
+def _cart_pose(value) -> np.ndarray | None:
+    """SDK pose in metres and xyzw order. Never substitute an identity rotation."""
+    pose = np.array(value, dtype=np.float64, copy=True)
+    if pose.shape != (7,) or not np.all(np.isfinite(pose)):
+        return None
+    norm = np.linalg.norm(pose[3:])
+    if not np.isfinite(norm) or norm < 1e-6:
+        return None
+    pose[3:] /= norm
+    return pose
+
+
 def sim_gripper_to_opening(q_sim: float, sim_range, eeff_range) -> float:
     """Map the sim finger joint (0 = closed) to the controller's opening in metres."""
     sim_lo, sim_hi = (float(v) for v in sim_range)
@@ -183,8 +195,15 @@ class CVTERealOutput:
 
     def read_cart_pose(self, side: str) -> np.ndarray | None:
         pose = getattr(self._bot, f"get_{side}_cart_pose")()
-        pose = np.asarray(pose if pose is not None else [], dtype=np.float64)
-        return pose if pose.shape == (7,) and np.all(np.isfinite(pose)) else None
+        return _cart_pose(pose)
+
+    def require_cart_pose(self, side: str) -> np.ndarray:
+        # The SDK exposes both cartesian and joint feedback from the same arm state.
+        self.read_arm_positions(side)
+        pose = self.read_cart_pose(side)
+        if pose is None:
+            raise CVTEFeedbackError(f"{side}: missing or invalid Cartesian feedback")
+        return pose
 
     def check_startup_state(self) -> list[str]:
         problems = []
@@ -275,6 +294,14 @@ class CVTERealOutput:
                     )
             self._motion_enabled = True
 
+    def _gripper_command(self, side: str, gripper_m: float | None) -> float:
+        if gripper_m is None:
+            return -1.0
+        if not np.isfinite(gripper_m):
+            raise CVTEError(f"{side}: invalid gripper target")
+        lower, upper = self.gripper_range(side)
+        return float(np.clip(gripper_m, lower, upper))
+
     def send_joints(self, side: str, q_rad, *, gripper_m: float | None = None) -> np.ndarray:
         """Stream a joint target (clamped to limits); returns what was sent."""
         q = _joints(q_rad, f"{side} target")
@@ -282,10 +309,7 @@ class CVTERealOutput:
             self._require_motion(side)
             limits = self._limits[side]
             q = np.clip(q, limits[:, 0], limits[:, 1])
-            eeff = -1.0
-            if gripper_m is not None:
-                lower, upper = self.gripper_range(side)
-                eeff = float(np.clip(gripper_m, lower, upper))
+            eeff = self._gripper_command(side, gripper_m)
             result = getattr(self._bot, f"track_{side}_joint")(q.tolist(), eeff)
             if result != 1:
                 self._fault = self._fault or f"{side}: track_{side}_joint returned {result}"
@@ -293,6 +317,28 @@ class CVTERealOutput:
             self._last_command[side] = (q.copy(), self.clock())
             self.commands_sent += 1
             return q
+
+    def send_pose(self, side: str, pose, *, gripper_m: float | None = None) -> np.ndarray:
+        """Stream [x, y, z, qx, qy, qz, qw] in the SDK's own Cartesian frame."""
+        with self._lock:
+            self._require_motion(side)
+            self.read_arm_positions(side)  # Reject stale feedback even at dispatch.
+            target = _cart_pose(pose)
+            if target is None:
+                raise CVTEError(f"{side}: invalid Cartesian target")
+            target_pose = target.tolist()
+            eeff = self._gripper_command(side, gripper_m)
+            if side == "left":
+                result = self._bot.track_left_pose(target_pose, eeff)
+            else:
+                result = self._bot.track_right_pose(target_pose, eeff)
+            if result != 1:
+                self._fault = self._fault or f"{side}: track_{side}_pose returned {result}"
+                raise CVTEError(self._fault)
+            # A previous --home command is no longer a joint tracking reference.
+            self._last_command.pop(side, None)
+            self.commands_sent += 1
+            return target
 
     def last_command(self, side: str) -> np.ndarray | None:
         with self._lock:

@@ -14,7 +14,7 @@ import mujoco
 from utils.core.body.ik import solve_body_pose_ik
 from utils.core.body.wrist_tracker import WristTracker
 from utils.core.hand.retarget import HandRetargeter
-from utils.core.quaternion import matrix_to_quaternion
+from utils.core.quaternion import matrix_to_quaternion, quaternion_to_matrix
 
 
 def slerp_step(current_quat: np.ndarray, target_quat: np.ndarray, gain: float) -> np.ndarray:
@@ -50,12 +50,14 @@ class TeleopArmController:
         args,
         *,
         hand_config: str | None = None,
+        hand_retarget_overrides: dict | None = None,
         hand_type: str = "",
         home_qpos: np.ndarray | None = None,
         robot_label: str = "robot",
         arm_joint_names: tuple[str, ...] | None = None,
         hand_joint_names: tuple[str, ...] | None = None,
         ee_body_name: str | None = None,
+        ee_flange_offset: np.ndarray | tuple[float, float, float] | None = None,
         base_body_name: str | None = "base_link",
         hand_qpos_mapping: tuple[int, ...] | list[int] | np.ndarray | None = None,
         position_deadband: float = 0.0,
@@ -85,6 +87,15 @@ class TeleopArmController:
         self.ee_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, self.ee_body_name)
         if self.ee_body_id == -1:
             raise ValueError(f"Body '{self.ee_body_name}' not found.")
+        # Flange-frame vector to the IK end-effector frame. Non-zero only when
+        # the end effector is welded ahead of the flange (e.g. a gripper's
+        # grasp point); controller-side pose teleoperation needs it to command
+        # the flange that puts *that* point where the hand is.
+        self.ee_flange_offset = (
+            np.zeros(3, dtype=np.float64)
+            if ee_flange_offset is None
+            else np.asarray(ee_flange_offset, dtype=np.float64).reshape(3)
+        )
 
         if arm_joint_names is None:
             raise ValueError("arm_joint_names must be provided.")
@@ -128,7 +139,11 @@ class TeleopArmController:
         ]
         self.hand_actuator_ids = [self._actuator_id_for_joint(name) for name in self.hand_joint_names]
 
-        self.hand_retargeter = HandRetargeter(hand_config, side) if hand_config else None
+        self.hand_retargeter = (
+            HandRetargeter(hand_config, side, overrides=hand_retarget_overrides)
+            if hand_config
+            else None
+        )
         self.hand_qpos_mapping = (
             np.array(hand_qpos_mapping, dtype=int) if hand_qpos_mapping is not None else None
         )
@@ -188,12 +203,36 @@ class TeleopArmController:
         self.reset_baseline_from_current_pose()
 
     def reset_baseline_from_current_pose(self) -> None:
-        self.tracker.reset_baseline(
+        self.reset_pose_baseline(
             self.data.xpos[self.ee_body_id].copy(),
             matrix_to_quaternion(self.data.xmat[self.ee_body_id].reshape(3, 3).copy()),
         )
+
+    def reset_pose_baseline(self, position, quaternion) -> None:
+        """Keep the VR anchor, but start both the target and smoothing at this pose."""
+        self.tracker.reset_baseline(position, quaternion)
         self.cmd_pos = self.tracker.target_position.copy()
-        self.cmd_quat = np.array(self.tracker.target_quaternion, dtype=np.float64)
+        self.cmd_quat = self.tracker.target_quaternion.copy()
+
+    def ee_pose_from_flange(self, position, quaternion) -> np.ndarray:
+        """Express a reported flange pose at the IK end-effector frame."""
+        return np.asarray(position, dtype=np.float64) + quaternion_to_matrix(quaternion) @ self.ee_flange_offset
+
+    def reset_pose_baseline_from_flange(self, position, quaternion) -> None:
+        """Anchor the VR pose on a reported flange pose, expressed at the ee frame.
+
+        With a gripper the end effector sits ahead of the flange, so anchoring
+        on the flange would make every wrist rotation sweep the jaws through a
+        wide arc. Anchoring on the ee frame keeps a twist about the grasp point.
+        """
+        self.reset_pose_baseline(self.ee_pose_from_flange(position, quaternion), quaternion)
+
+    def cmd_flange_pose(self) -> tuple[np.ndarray, np.ndarray]:
+        """The flange pose that puts the tracked ee target where the hand is."""
+        return (
+            self.cmd_pos - quaternion_to_matrix(self.cmd_quat) @ self.ee_flange_offset,
+            np.array(self.cmd_quat, dtype=np.float64),
+        )
 
     def update_from_pose(self, robot_position, robot_quaternion) -> None:
         self.tracker.update(robot_position, robot_quaternion)
@@ -236,6 +275,25 @@ class TeleopArmController:
         self.latest_hand_qpos = np.array([lo + t * (hi - lo)], dtype=np.float64)
         return True
 
+    def update_hand_from_trigger(
+        self,
+        trigger: float | None,
+    ) -> bool:
+        """Drive a single-DOF parallel gripper from a Pico trigger value.
+
+        ``trigger`` is 0.0 (released, fully open) to 1.0 (pressed, fully
+        closed), the controller-mode counterpart of ``update_hand_from_pinch``.
+        No-ops for every robot whose "hand" is not exactly one joint.
+        """
+        if trigger is None or len(self.hand_dof_indices) != 1:
+            return False
+        if not np.isfinite(trigger):
+            return False
+        lo, hi = self.model.jnt_range[self.hand_joint_ids[0]]
+        t = float(np.clip(trigger, 0.0, 1.0))
+        self.latest_hand_qpos = np.array([hi + (lo - hi) * t], dtype=np.float64)
+        return True
+
     def mapped_hand_qpos(self) -> np.ndarray | None:
         if self.latest_hand_qpos is None:
             return None
@@ -246,7 +304,10 @@ class TeleopArmController:
     def step_ik(self) -> np.ndarray:
         return self.solve_ik(self.target_position, self.target_quaternion)
 
-    def step_smoothed_ik(self, last_valid_packet_time: float, now: float, packet_timeout_s: float) -> np.ndarray | None:
+    def step_smoothed_pose(
+        self, last_valid_packet_time: float, now: float, packet_timeout_s: float,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Advance the position and orientation targets without running local IK."""
         if not self.tracker.initialized or now - last_valid_packet_time > packet_timeout_s:
             return None
         if self.pos_gain is not None:
@@ -257,7 +318,11 @@ class TeleopArmController:
             self.cmd_quat = slerp_step(self.cmd_quat, self.tracker.target_quaternion, self.rot_gain)
         else:
             self.cmd_quat = np.array(self.tracker.target_quaternion, dtype=np.float64)
-        return self.solve_ik(self.cmd_pos, self.cmd_quat)
+        return self.cmd_pos, self.cmd_quat
+
+    def step_smoothed_ik(self, last_valid_packet_time: float, now: float, packet_timeout_s: float) -> np.ndarray | None:
+        target = self.step_smoothed_pose(last_valid_packet_time, now, packet_timeout_s)
+        return None if target is None else self.solve_ik(*target)
 
     def solve_ik(self, target_position: np.ndarray, target_quaternion: np.ndarray) -> np.ndarray:
         return solve_body_pose_ik(
@@ -272,6 +337,7 @@ class TeleopArmController:
             current_q_weight=self.args.ik_current_weight,
             dof_indices=self.arm_dof_indices,
             home_qpos=self.arm_home_qpos,
+            home_weight=getattr(self.args, "ik_home_weight", 0.01),
             collision=self.collision,
             joint_limit_margin=self.joint_limit_margin,
         )

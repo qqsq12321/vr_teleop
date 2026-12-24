@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import time
+
+import numpy as np
 
 from utils.adapters.input.quest3 import (
     make_socket,
@@ -19,6 +22,7 @@ from utils.adapters.input.quest3 import (
 class InputPollResult:
     saw_valid_data: bool = False
     stop_requested: bool = False
+    wrist_received_at: dict[str, float] = field(default_factory=dict)
 
 
 class TeleopInputStream:
@@ -29,6 +33,9 @@ class TeleopInputStream:
         self.sock = None
         self.avp_input = None
         self.pico4_input = None
+        # Pico 4 either streams bare-hand tracking (default) or controller
+        # state; the controller path is the only one with a dead-man grip.
+        self.pico4_input_mode = getattr(args, "pico4_input_mode", "hand")
 
         if args.input_source == "avp":
             from utils.adapters.input.avp import AVPInput
@@ -45,7 +52,11 @@ class TeleopInputStream:
                 port=args.pico4_port,
                 broadcast_port=args.pico4_broadcast_port,
             )
-            print(f"  Input: Pico 4 ({args.pico4_mode})")
+            detail = (
+                "controller: grip = dead-man, trigger = gripper"
+                if self.pico4_input_mode == "controller" else "bare-hand tracking"
+            )
+            print(f"  Input: Pico 4 ({args.pico4_mode}; {detail})")
         else:
             self.sock = make_socket(args.port)
             print(f"  Input: Quest 3 (UDP port {args.port})")
@@ -69,10 +80,15 @@ class TeleopInputStream:
                 wrist = self.avp_input.get_wrist_pose(side)
                 if wrist is not None:
                     arm.update_from_pose(*wrist)
+                    result.wrist_received_at[side] = time.monotonic()
                     result.saw_valid_data = True
             return result
 
         if self.pico4_input is not None:
+            if self.pico4_input_mode == "controller":
+                return self._poll_pico4_controllers(
+                    left_arm, right_arm, result, allow_stop_gesture
+                )
             for arm, side in ((left_arm, "left"), (right_arm, "right")):
                 if arm is None:
                     continue
@@ -80,9 +96,10 @@ class TeleopInputStream:
                     result.saw_valid_data = True
                 if arm.update_hand_from_pinch(self.pico4_input.get_pinch_distance(side)):
                     result.saw_valid_data = True
-                wrist = self.pico4_input.get_wrist_pose(side)
+                wrist, received_at = self.pico4_input.get_wrist_sample(side)
                 if wrist is not None:
                     arm.update_from_pose(*wrist)
+                    result.wrist_received_at[side] = received_at
                     result.saw_valid_data = True
             return result
 
@@ -104,7 +121,42 @@ class TeleopInputStream:
             if wrist_pose is not None:
                 robot_position, robot_quaternion = quest3_pose_converter(wrist_pose)
                 arm.update_from_pose(robot_position, robot_quaternion)
+                result.wrist_received_at[side] = time.monotonic()
                 result.saw_valid_data = True
+        return result
+
+    # Grip below this counts as released: the arm holds, and the next sample
+    # re-anchors the tracker so re-gripping does not snap the arm.
+    PICO4_GRIP_THRESHOLD = 0.1
+
+    def _poll_pico4_controllers(self, left_arm, right_arm, result, allow_stop_gesture):
+        """Drive the arms from Pico controller poses instead of hand tracking.
+
+        Same convention as the RealMan controller entrypoint: the grip is a
+        software dead-man switch, the menu button stops the session when the
+        caller allows it, and the trigger drives a single-DOF gripper.
+        """
+        from utils.adapters.input.pico4 import transform_pico4_to_robot_pose
+
+        for arm, side in ((left_arm, "left"), (right_arm, "right")):
+            if arm is None:
+                continue
+            controller = self.pico4_input.get_controller(side)
+            if controller is None:
+                continue
+            if allow_stop_gesture and controller.get("menuButton", False):
+                result.stop_requested = True
+                return result
+            if float(controller.get("grip", 0.0)) <= self.PICO4_GRIP_THRESHOLD:
+                arm.tracker.reset_input_reference()
+                continue
+            pose = controller["pose"]
+            if pose.shape[0] < 7 or np.allclose(pose[:3], 0.0):
+                continue
+            arm.update_from_pose(*transform_pico4_to_robot_pose(pose[:3], pose[3:7]))
+            arm.update_hand_from_trigger(float(controller.get("trigger", 0.0)))
+            result.wrist_received_at[side] = controller["received_at"]
+            result.saw_valid_data = True
         return result
 
     def get_pico4_head_pose(self):

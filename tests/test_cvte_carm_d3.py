@@ -10,7 +10,8 @@ import pytest
 
 from example import teleop_sim
 from utils.core.arm_controller import TeleopArmController
-from utils.robots.cvte_carm_d3 import CVTECArmD3Spec
+from utils.core.quaternion import matrix_to_quaternion
+from utils.robots.cvte_carm_d3 import GRIPPER_TCP_OFFSET, CVTECArmD3Spec
 from utils.robots.realman_rm75b import RealManRM75BInspireSpec
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +61,9 @@ def _arm_controller(model: mujoco.MjModel, data: mujoco.MjData, spec, side: str)
         arm_joint_names=spec.arm_joint_names(side),
         hand_joint_names=spec.hand_joint_names(side),
         ee_body_name=spec.ee_body_name(side),
+        ee_flange_offset=(
+            spec.ee_flange_offset(side) if hasattr(spec, "ee_flange_offset") else None
+        ),
         base_body_name=spec.base_body_name,
         hand_qpos_mapping=spec.hand_qpos_mapping,
     )
@@ -104,7 +108,7 @@ def test_home_pose_points_both_grippers_forward(model: mujoco.MjModel, spec: CVT
     positions = {}
     for side in ("left", "right"):
         body_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, spec.ee_body_name(side))
-        # gripper_base +Z is the finger (approach) direction.
+        # Flange +Z is the gripper approach direction in this model.
         finger_direction = data.xmat[body_id].reshape(3, 3)[:, 2]
         assert finger_direction[0] > 0.98
         positions[side] = data.xpos[body_id].copy()
@@ -112,8 +116,59 @@ def test_home_pose_points_both_grippers_forward(model: mujoco.MjModel, spec: CVT
     left, right = positions["left"], positions["right"]
     assert left[0] > 0.25
     assert left[0] == pytest.approx(right[0], abs=1e-6)
-    assert left[1] == pytest.approx(-right[1], abs=1e-6)
+    # The 1.2 mm jaw x-offset picks up the URDF's ~4e-6 flange quaternion
+    # rounding, so mirroring is exact only to a few micrometres.
+    assert left[1] == pytest.approx(-right[1], abs=1e-5)
     assert left[2] == pytest.approx(right[2], abs=1e-6)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_ik_end_effector_sits_at_the_grasp_centre(model, spec, side):
+    """A gripper's IK frame is between its jaws, not on the flange behind them."""
+    suffix = side.upper()
+    assert spec.ee_body_name(side) == f"gripper_tcp-{suffix}"
+    assert spec.flange_body_name(side) == f"link8-{suffix}"
+
+    data = _home_data(model)
+    tcp_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, spec.ee_body_name(side))
+    base_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, f"gripper_base-{suffix}")
+    flange_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, f"link8-{suffix}")
+
+    # A welded, massless frame: same orientation as the flange, no dynamics.
+    assert model.body_parentid[tcp_id] == base_id
+    assert model.body_mass[tcp_id] == 0.0
+    np.testing.assert_allclose(
+        data.xmat[tcp_id].reshape(3, 3), data.xmat[flange_id].reshape(3, 3), atol=1e-12
+    )
+    offset = data.xmat[flange_id].reshape(3, 3).T @ (data.xpos[tcp_id] - data.xpos[flange_id])
+    np.testing.assert_allclose(offset, GRIPPER_TCP_OFFSET, atol=1e-9)
+    np.testing.assert_allclose(spec.ee_flange_offset(side), GRIPPER_TCP_OFFSET, atol=1e-12)
+
+    # Mid-way along the flat inner pads, so a VR wrist twist pivots where the
+    # grasped object sits (~127 mm ahead of the flange) instead of at the flange.
+    pad_z = _pad_extent_z(model, data, side)
+    assert pad_z[0] < offset[2] < pad_z[1]
+    assert offset[2] == pytest.approx(0.5 * (pad_z[0] + pad_z[1]), abs=1e-3)
+
+
+def _pad_extent_z(model, data, side) -> tuple[float, float]:
+    """z span of the closed jaws' facing pads, in the gripper_base frame."""
+    suffix = side.upper()
+    base_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, f"gripper_base-{suffix}")
+    base_pos = data.xpos[base_id]
+    base_rot = data.xmat[base_id].reshape(3, 3)
+    points = []
+    for name in (f"gripper_right-{suffix}", f"gripper_left-{suffix}"):
+        body_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, name)
+        for geom_id in range(model.body_geomadr[body_id], model.body_geomadr[body_id] + model.body_geomnum[body_id]):
+            mesh_id = model.geom_dataid[geom_id]
+            start = model.mesh_vertadr[mesh_id]
+            verts = model.mesh_vert[start : start + model.mesh_vertnum[mesh_id]]
+            world = verts @ data.geom_xmat[geom_id].reshape(3, 3).T + data.geom_xpos[geom_id]
+            points.append((world - base_pos) @ base_rot)
+    points = np.vstack(points)
+    inner = points[np.abs(points[:, 1]) < 1e-3]  # the faces that meet when closed
+    return float(inner[:, 2].min()), float(inner[:, 2].max())
 
 
 def test_gripper_mimic_equality_holds_under_forward_dynamics(model: mujoco.MjModel) -> None:
@@ -187,3 +242,40 @@ def test_cvte_gripper_never_loads_a_retarget_config(spec: CVTECArmD3Spec) -> Non
     for side in ("left", "right"):
         assert spec.hand_config_path("pico4", side) is None
         assert teleop_sim._resolve_hand_config(args, spec, side) is None
+
+
+def test_pose_mode_anchors_and_commands_the_grasp_centre(model, spec) -> None:
+    """The SDK reports and drives the flange, but the hand maps onto the jaws.
+
+    Anchoring on the reported flange pose must put the tracker target on the
+    grasp point, and the pose sent back must be the flange that preserves it.
+    """
+    data = _home_data(model)
+    controller = _arm_controller(model, data, spec, "left")
+    flange_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, spec.flange_body_name("left"))
+    tcp_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, spec.ee_body_name("left"))
+    flange_pos = data.xpos[flange_id].copy()
+    flange_quat = np.asarray(matrix_to_quaternion(data.xmat[flange_id].reshape(3, 3)))
+
+    controller.reset_pose_baseline_from_flange(flange_pos, flange_quat)
+    np.testing.assert_allclose(controller.tracker.target_position, data.xpos[tcp_id], atol=1e-9)
+    np.testing.assert_allclose(controller.tracker.target_quaternion, flange_quat, atol=1e-12)
+
+    cmd_pos, cmd_quat = controller.cmd_flange_pose()
+    np.testing.assert_allclose(cmd_pos, flange_pos, atol=1e-9)
+    np.testing.assert_allclose(cmd_quat, flange_quat, atol=1e-12)
+    np.testing.assert_allclose(
+        controller.ee_pose_from_flange(cmd_pos, cmd_quat), data.xpos[tcp_id], atol=1e-9
+    )
+
+    # A 90 deg commanded wrist twist about the flange's own axis keeps the grasp
+    # point fixed, which is the whole reason for tracking it.
+    half = np.cos(np.pi / 4.0), np.sin(np.pi / 4.0)
+    axis = data.xmat[flange_id].reshape(3, 3)[:, 2]
+    twist = np.array([axis[0] * half[1], axis[1] * half[1], axis[2] * half[1], half[0]])
+    controller.cmd_quat = twist  # rotate about the tool axis through the flange centre
+    twisted_pos, twisted_quat = controller.cmd_flange_pose()
+    moved = np.linalg.norm(
+        controller.ee_pose_from_flange(twisted_pos, twisted_quat) - controller.ee_pose_from_flange(flange_pos, flange_quat)
+    )
+    assert moved == pytest.approx(0.0, abs=1e-9)

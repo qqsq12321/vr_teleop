@@ -48,7 +48,12 @@ def default_inspire_hand_config_path(input_source: str = "quest3", side: str = "
 class HandRetargeter:
     """Wraps AnyDexRetarget: VR landmarks -> linker_l20 joint angles."""
 
-    def __init__(self, config_path: str | Path | None = None, side: str = "right"):
+    def __init__(
+        self,
+        config_path: str | Path | None = None,
+        side: str = "right",
+        overrides: dict | None = None,
+    ):
         from anydexretarget import Retargeter
 
         if config_path is None:
@@ -59,7 +64,14 @@ class HandRetargeter:
             print("Hand retargeting will be disabled. Use --hand-config to specify.")
             self._retargeter = None
             return
-        self._retargeter = Retargeter.from_yaml(str(config_path), side)
+        if overrides:
+            import yaml
+
+            config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            config.setdefault("retarget", {}).update(overrides)
+            self._retargeter = Retargeter(config, side)
+        else:
+            self._retargeter = Retargeter.from_yaml(str(config_path), side)
         print(f"Retargeter loaded from {config_path}")
 
     @property

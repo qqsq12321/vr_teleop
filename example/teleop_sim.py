@@ -36,6 +36,7 @@ from utils.core.quaternion import (
     transform_vr_to_robot_pose,
 )
 from utils.robots.cvte_carm_d3 import CVTECArmD3Spec
+from utils.robots.cvte_carm_d3_sharpa import CVTECArmD3SharpaSpec
 from utils.robots.dexforce import DexForceSpec
 from utils.robots.galbot import GalbotInspireSpec
 from utils.robots.realman_rm75b import RealManRM75BInspireSpec
@@ -56,6 +57,7 @@ _REALMAN_RM75B_L20_SPEC = RealManRM75BL20Spec()
 _REALMAN_RM75B_SINGLE_SPEC = RealManRM75BSingleSpec()
 _REALMAN_RM75B_SINGLE_INSPIRE_SPEC = RealManRM75BSingleInspireSpec()
 _CVTE_CARM_D3_SPEC = CVTECArmD3Spec()
+_CVTE_CARM_D3_SHARPA_SPEC = CVTECArmD3SharpaSpec()
 
 
 _DEFAULT_HANDS = {
@@ -71,6 +73,8 @@ _HAND_ALIASES = {
     "linker": "linker_l20",
     "linker_l20": "linker_l20",
     "gripper": "gripper",
+    "sharpa": "sharpa",
+    "sharpa_wave": "sharpa",
     # Arm-only: teleoperation drives the flange and nothing beyond it.
     "none": "none",
 }
@@ -82,6 +86,7 @@ _ROBOT_HAND_SPECS = {
     ("realman_rm75b_single", "none"): _REALMAN_RM75B_SINGLE_SPEC,
     ("realman_rm75b_single", "inspire"): _REALMAN_RM75B_SINGLE_INSPIRE_SPEC,
     ("cvte", "gripper"): _CVTE_CARM_D3_SPEC,
+    ("cvte", "sharpa"): _CVTE_CARM_D3_SHARPA_SPEC,
 }
 _ALL_SIDES = ("left", "right")
 
@@ -124,6 +129,14 @@ def _resolve_hand_config(args: argparse.Namespace, spec, side: str = "right") ->
         return args.hand_config
     path = spec.hand_config_path(args.input_source, side=side)
     return None if path is None else str(path)
+
+
+def _hand_retarget_overrides(args: argparse.Namespace, spec, side: str = "right") -> dict | None:
+    """Per-spec retarget config overrides; skipped when the user supplied a config."""
+    if args.hand_config:
+        return None
+    method = getattr(spec, "hand_retarget_overrides", None)
+    return None if method is None else method(args.input_source, side=side)
 
 
 def _robot_label(args: argparse.Namespace) -> str:
@@ -297,6 +310,7 @@ def _run_bimanual(args: argparse.Namespace) -> None:
             side,
             args,
             hand_config=_resolve_hand_config(args, spec, side=side),
+            hand_retarget_overrides=_hand_retarget_overrides(args, spec, side=side),
             hand_type=spec.hand_type,
             **_controller_kwargs(spec, side, robot_label),
             **_collision_kwargs(model, spec),
@@ -324,9 +338,13 @@ def _run_bimanual(args: argparse.Namespace) -> None:
         while vis.is_running():
             loop_start = time.time()
 
-            input_stream.poll_arms(
-                arms.get("left"), arms.get("right"), _quest3_sim_pose_converter
+            poll = input_stream.poll_arms(
+                arms.get("left"), arms.get("right"), _quest3_sim_pose_converter,
+                allow_stop_gesture=True,
             )
+            if poll.stop_requested:
+                print("Stop requested from the input device.", flush=True)
+                break
             if input_stream.pico4_input is not None:
                 # Head pose → 躯干/颈部
                 head_raw = input_stream.get_pico4_head_pose()
@@ -442,7 +460,8 @@ def main() -> None:
             "(a single-DOF parallel gripper driven by VR pinch distance, not "
             "AnyDexRetarget), and none for realman_rm75b_single (arm only). "
             "realman_rm75b also accepts linker_l20; realman_rm75b_single also "
-            "accepts inspire."
+            "accepts inspire; cvte also accepts sharpa (Sharpa Wave pair, "
+            "retargeted through AnyDexRetarget)."
         ),
     )
     parser.add_argument(
@@ -511,8 +530,9 @@ def main() -> None:
     parser.add_argument(
         "--ik-current-weight",
         type=float,
-        default=0.1,
-        help="Weight for penalizing deviation from current pose in IK.",
+        default=None,
+        help="Weight for penalizing deviation from current pose in IK "
+             "(default 0.01 for cvte, as on the real D3; 0.1 otherwise).",
     )
     parser.add_argument(
         "--input-source",
@@ -554,11 +574,20 @@ def main() -> None:
         default=29888,
         help="Pico 4 direct-mode UDP broadcast port.",
     )
+    parser.add_argument(
+        "--pico4-input-mode",
+        default="hand",
+        choices=["hand", "controller"],
+        help="Pico 4 input: bare-hand tracking (default) or controllers "
+             "(grip = dead-man switch, trigger = gripper).",
+    )
     args = parser.parse_args()
     try:
         args.hand = _normalize_hand(args.robot, args.hand)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.ik_current_weight is None:
+        args.ik_current_weight = 0.01 if args.robot == "cvte" else 0.1
 
     _run_bimanual(args)
 

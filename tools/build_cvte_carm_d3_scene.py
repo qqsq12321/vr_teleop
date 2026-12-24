@@ -19,7 +19,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from utils.robots.cvte_carm_d3 import CVTECArmD3Spec  # noqa: E402
+from utils.robots.cvte_carm_d3 import GRIPPER_TCP_OFFSET, CVTECArmD3Spec  # noqa: E402
 
 ASSET_ROOT = ROOT / "assets" / "arm_body" / "cvte_carm_d3"
 SOURCE_URDF = ASSET_ROOT / "source" / "urdf" / "carm_d3.urdf"
@@ -179,6 +179,16 @@ def _assemble_scene(body_path: Path, scene_path: Path) -> None:
     for geom in worldbody.iter("geom"):
         if geom.get("mesh") is not None:
             geom.set("class", "cvte/visual")
+
+    # The grasp point between each pair of jaws, carrying no mass and no geom:
+    # it only gives the IK an end-effector frame at the object, not the flange.
+    for side in ("LEFT", "RIGHT"):
+        gripper_base = _find_named(worldbody, "body", f"gripper_base-{side}")
+        ET.SubElement(
+            gripper_base,
+            "body",
+            {"name": f"gripper_tcp-{side}", "pos": _fmt(GRIPPER_TCP_OFFSET)},
+        )
 
     base = _find_named(worldbody, "body", "base_link")
     worldbody.remove(base)

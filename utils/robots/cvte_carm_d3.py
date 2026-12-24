@@ -19,6 +19,13 @@ DEFAULT_SCENE = ROOT_DIR / "example" / "scene_config" / "scene_cvte_carm_d3.xml"
 # each arm, and the wrist joints stay at mid-range for IK headroom.
 ARM_HOME_QPOS = (0.0, 0.0, 0.0, -1.5707963267948966, 0.0, 0.0, 0.0)
 
+# Grasp centre between the jaws, in the flange (``gripper_base-*``) frame: the
+# middle of the flat inner pads, which span z = 91.5..163 mm and x = -22.7..25.3
+# mm for the closed fingers. The IK end effector sits here rather than on the
+# flange so that a VR wrist twist pivots about the grasp point instead of
+# swinging the whole gripper around a point 127 mm behind it.
+GRIPPER_TCP_OFFSET = (0.0012, 0.0, 0.1273)
+
 
 @dataclass(frozen=True)
 class CVTECArmD3Spec:
@@ -48,14 +55,26 @@ class CVTECArmD3Spec:
         return (f"gripper_right_joint-{suffix}",)
 
     def ee_body_name(self, side: str) -> str:
+        # The grasp point between the jaws, not the flange: VR wrist rotations
+        # then pivot where the grasped object sits.
+        return self.gripper_tcp_body_name(side)
+
+    def gripper_tcp_body_name(self, side: str) -> str:
+        # Massless frame body the scene builder welds into gripper_base-* at
+        # GRIPPER_TCP_OFFSET.
         suffix = "LEFT" if side == "left" else "RIGHT"
-        return f"gripper_base-{suffix}"
+        return f"gripper_tcp-{suffix}"
 
     def flange_body_name(self, side: str) -> str:
         # Tool flange: fixed `joint8` at the link7 tip, the frame the controller
         # reports as its Cartesian pose.
         suffix = "LEFT" if side == "left" else "RIGHT"
         return f"link8-{suffix}"
+
+    def ee_flange_offset(self, side: str) -> np.ndarray:
+        """Flange-frame vector from ``flange_body_name`` to ``ee_body_name``."""
+        del side
+        return np.asarray(GRIPPER_TCP_OFFSET, dtype=np.float64)
 
     def arm_home_qpos(self, side: str) -> np.ndarray:
         del side

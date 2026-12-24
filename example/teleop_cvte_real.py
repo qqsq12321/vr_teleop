@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Teleoperate a real CVTE CARM D3 dual arm (+ parallel grippers) from VR.
 
-Pipeline: VR wrist tracking -> MuJoCo pose IK -> SDK ``track_*_joint`` at
---publish-hz, with the thumb-index pinch distance opening/closing the gripper.
+Default: VR wrist deltas -> MuJoCo IK -> SDK ``track_*_joint``.
+Use --control-space pose for SDK ``track_*_pose`` (controller-side IK) instead.
+With the default --hand gripper the parallel gripper follows pinch distance or
+the Pico controller trigger; --hand sharpa drives Sharpa Wave hands through the
+official Python SDK from the AnyDex ``sharpa_hand`` retargeting.
 
-The arms teleoperate from wherever they currently are; --home first performs a
-smooth --home-duration ramp to the "forearms forward" pose. Commands are clamped to
-the joint limits and rate-limited (--max-joint-speed). Any stale feedback,
-controller error, or persistent joint tracking error stops the session.
+Every session first ramps smoothly in joint space to the "forearms forward"
+startup pose, then teleoperates from there. Only joint commands
+are locally clamped to joint limits. Stale joint feedback or a controller
+fault stops the session.
 
 The D3 joints have NO brakes: on exit this stops the tracking task and leaves
 the servos enabled so the arms hold. Keep the hardware E-stop in reach, and
@@ -31,25 +34,29 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "third_party" / "AnyDexRetarget"))
 
 import numpy as np
 
 from utils.adapters.output.cvte_real import SIDES, CVTEError, CVTERealOutput, sim_gripper_to_opening
+from utils.adapters.output.sharpa_real import SharpaWaveRealOutput
 from utils.core.arm_controller import TeleopArmController
 from utils.core.quaternion import matrix_to_quaternion, transform_vr_to_robot_pose
 from utils.robots.cvte_carm_d3 import CVTECArmD3Spec
+from utils.robots.cvte_carm_d3_sharpa import CVTECArmD3SharpaSpec
 
-_SPEC = CVTECArmD3Spec()
+_SPECS = {"gripper": CVTECArmD3Spec(), "sharpa": CVTECArmD3SharpaSpec()}
+_SPEC = _SPECS["gripper"]
 LOG = logging.getLogger(__name__)
 
 PACKET_TIMEOUT_S = 0.25
-POSITION_SCALE = 1.0  # 1:1 hand-to-gripper translation.
-EMA_ALPHA = 0.8
+POSITION_SCALE = 1.0  # 1:1 hand-to-flange translation.
+EMA_ALPHA = 0.8  # Same wrist EMA as simulation.
 ROT_WEIGHT = 1.0
 IK_DAMPING = 1e-3
-IK_CURRENT_WEIGHT = 0.1
-POS_GAIN = 0.3  # ~0.13 s to cover 90% of a step; 1.0 = no smoothing, as in simulation.
-ROT_GAIN = 0.3
+IK_CURRENT_WEIGHT = 0.01
+IK_HOME_WEIGHT = 0.01
+ROT_GAIN = 1.0
 POSITION_DEADBAND = 0.0  # Off, as in simulation: small motions are followed.
 ROTATION_DEADBAND_DEG = 0.0
 HOME_TOLERANCE_RAD = 0.02
@@ -61,24 +68,31 @@ def _quest3_pose_converter(wrist_pose):
 
 
 def _make_controller(model, data, ik_data, side, args):
+    hand_config = _SPEC.hand_config_path(args.input_source, side)
     return TeleopArmController(
         model,
         data,
         ik_data,
         side,
         args,
-        hand_config=None,  # The gripper is driven by pinch distance, not AnyDex.
+        hand_config=None if hand_config is None else str(hand_config),
+        hand_retarget_overrides=(
+            _SPEC.hand_retarget_overrides(args.input_source, side)
+            if hasattr(_SPEC, "hand_retarget_overrides")
+            else None
+        ),
         hand_type=_SPEC.hand_type,
         robot_label="CVTE D3",
         home_qpos=_SPEC.arm_home_qpos(side),
         arm_joint_names=_SPEC.arm_joint_names(side),
         hand_joint_names=_SPEC.hand_joint_names(side),
         ee_body_name=_SPEC.ee_body_name(side),
+        ee_flange_offset=_SPEC.ee_flange_offset(side),
         base_body_name=_SPEC.base_body_name,
         hand_qpos_mapping=_SPEC.hand_qpos_mapping,
         position_deadband=args.position_deadband,
         rotation_deadband_deg=args.rotation_deadband,
-        pos_gain=args.pos_gain,
+        pos_gain=None,  # Translation follows the target directly, as in simulation.
         rot_gain=args.rot_gain,
     )
 
@@ -98,7 +112,7 @@ def _flange_in_base(model, data, side):
     base_rot = data.xmat[base].reshape(3, 3)
     position = base_rot.T @ (data.xpos[flange] - data.xpos[base])
     quat_xyzw = matrix_to_quaternion(base_rot.T @ data.xmat[flange].reshape(3, 3))
-    shoulder = model.body_pos[model.body(f"link1-{side.upper()}").id]
+    shoulder = model.body_pos[model.jnt_bodyid[model.joint(_SPEC.arm_joint_names(side)[0]).id]]
     return position, np.asarray(quat_xyzw), position - shoulder
 
 
@@ -121,8 +135,10 @@ def _print_report(model, data, output, gripper_sides) -> None:
         print(f"  measured joints (deg): {np.round(np.degrees(q), 2).tolist()}")
         if side in gripper_sides:
             print(f"  gripper: detected, opening range {output.gripper_range(side)} m")
-        else:
+        elif _SPEC.hand_type == "cvte_gripper":
             print("  gripper: not detected (pinch control disabled for this side)")
+        else:
+            print(f"  end effector: {_SPEC.hand_type} (gripper not used)")
         position, quat, shoulder = _flange_in_base(model, data, side)
         cart = output.read_cart_pose(side)
         print(f"  model flange in base_link (m): {np.round(position, 4).tolist()}")
@@ -148,13 +164,15 @@ def _viewer_qpos(model, data, output, sides_moving, show_measured):
         if show_measured or side not in sides_moving:
             for name, value in zip(_SPEC.arm_joint_names(side), output.read_arm_positions(side)):
                 qpos[model.jnt_qposadr[model.joint(name).id]] = value
+        if _SPEC.hand_type != "cvte_gripper":
+            continue
         driven = qpos[model.jnt_qposadr[model.joint(f"gripper_right_joint-{suffix}").id]]
         qpos[model.jnt_qposadr[model.joint(f"gripper_left_joint-{suffix}").id]] = driven
     return qpos
 
 
 def _motion_line(model, fk_data, controller, output, side, ee_start) -> str:
-    """Hand vs IK target vs measured gripper translation since teleop start (cm, base axes)."""
+    """Hand vs IK target vs measured grasp-point translation since teleop start (cm, base axes)."""
     import mujoco
 
     def cm(vector):
@@ -171,11 +189,49 @@ def _motion_line(model, fk_data, controller, output, side, ee_start) -> str:
             f"measured {cm(measured)} cm  wrist rot(deg) {np.round(np.degrees(rotation), 1).tolist()}")
 
 
+def _pose_target(controller, output, side, last_wrist, received_at, now):
+    """Anchor each grip to the measured SDK flange pose, tracked at the grasp point.
+
+    The SDK drives the flange, but the hand maps onto the gripper's grasp point,
+    so the target is converted back to the flange pose that puts the grasp point
+    where the hand is.
+    """
+    if not controller.tracker.initialized:
+        last_wrist.pop(side, None)
+        return None
+    if received_at is not None and now - received_at <= PACKET_TIMEOUT_S:
+        if side not in last_wrist:
+            measured = output.require_cart_pose(side)
+            controller.reset_pose_baseline_from_flange(measured[:3], measured[3:])
+        last_wrist[side] = received_at
+    if side not in last_wrist:
+        # A cached sample received before a timeout must not become the new anchor.
+        controller.tracker.reset_input_reference()
+        return None
+
+    target = controller.step_smoothed_pose(last_wrist[side], now, PACKET_TIMEOUT_S)
+    if target is None:
+        return None
+    return np.concatenate(controller.cmd_flange_pose())
+
+
+def _pose_motion_line(controller, output, side) -> str:
+    wrist = np.degrees(output.read_arm_positions(side)[5:7])
+    label = f"{side[0].upper()} measured J6/J7 (deg) {np.round(wrist, 1).tolist()}"
+    if not controller.tracker.initialized:
+        return f"{label}  waiting for wrist input"
+    measured = output.require_cart_pose(side)
+    cmd_pos, cmd_quat = controller.cmd_flange_pose()
+    distance = np.linalg.norm(cmd_pos - measured[:3])
+    angle = _quat_angle_deg(cmd_quat, measured[3:])
+    return f"{label}  flange pose error {distance * 1000:.1f} mm / {angle:.1f} deg"
+
+
 def _ramp_to_home(output, sides, duration_s, period_s) -> float:
     """Smoothstep every selected arm from its measured pose to the home pose.
 
-    Streams through the same clamped, rate-limited ``send_joints`` path as
-    teleop (the controller rejects the SDK's timed TASK_PVT move), then holds
+    Streams through ``send_joints`` regardless of the teleoperation space
+    (the controller rejects the SDK's timed TASK_PVT move), then holds
     the target until the measured joints arrive. Returns the final max error.
     """
     start = {side: output.read_arm_positions(side) for side in sides}
@@ -210,6 +266,8 @@ def _raise_keyboard_interrupt(_signum, _frame) -> None:
 def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_factory=None) -> int:
     import mujoco
 
+    global _SPEC
+    _SPEC = _SPECS[args.hand]
     model = mujoco.MjModel.from_xml_path(str(_SPEC.scene_path))
     data = mujoco.MjData(model)
     ik_data = mujoco.MjData(model)
@@ -219,6 +277,7 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
     mujoco.mj_resetDataKeyframe(model, data, model.key("home").id)
     mujoco.mj_forward(model, data)
     sides = SIDES if args.arm == "both" else (args.arm,)
+    pose_mode = args.control_space == "pose"
 
     output = output_factory(
         args.ip,
@@ -229,6 +288,7 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
     )
     input_stream = None
     viewer = None
+    hand_outputs = {}
     prev_sigterm = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     try:
         print(f"Connecting to the D3 controller at {args.ip} ...", flush=True)
@@ -239,12 +299,18 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
             return 1
         output.load_limits_from_model(model, {side: _SPEC.arm_joint_names(side) for side in SIDES})
 
-        gripper_sides = () if args.no_gripper else tuple(s for s in sides if output.gripper_available(s))
+        gripper_sides = (
+            ()
+            if args.no_gripper or args.hand != "gripper"
+            else tuple(s for s in sides if output.gripper_available(s))
+        )
         arms = {side: _make_controller(model, data, ik_data, side, args) for side in SIDES}
         _sync_measured(model, data, arms, output)
-        sim_gripper_range = {
-            side: model.jnt_range[model.joint(_SPEC.hand_joint_names(side)[0]).id].copy() for side in SIDES
-        }
+        sim_gripper_range = (
+            {side: model.jnt_range[model.joint(_SPEC.hand_joint_names(side)[0]).id].copy() for side in SIDES}
+            if gripper_sides
+            else {}
+        )
 
         if args.report:
             _print_report(model, data, output, gripper_sides)
@@ -256,20 +322,34 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
             print("Refusing to start. Use the web UI (复位) and re-run with --read-only --report.")
             return 1
 
+        if pose_mode and not args.home_only:
+            for side in sides:
+                output.require_cart_pose(side)  # Check before enabling motion or the startup ramp.
+
         if not args.read_only:
             print("Enabling motion (clear errors, servo on, POSITION mode) ...", flush=True)
             output.enable_motion()
-            if args.home:
-                print(f"Moving {', '.join(sides)} to the startup pose over {args.home_duration:.1f}s ...", flush=True)
-                error = _ramp_to_home(output, sides, args.home_duration, 1.0 / args.publish_hz)
-                print(f"  At the startup pose (max joint error {np.degrees(error):.2f} deg).", flush=True)
-                # Never build the IK baseline from the pre-move or assumed pose.
-                _sync_measured(model, data, arms, output)
-                if args.home_only:
-                    for side in sides:
-                        print(f"  {side} at (deg): {np.round(np.degrees(output.read_arm_positions(side)), 2).tolist()}")
-                    print("Homed. Exiting without teleoperation (--home-only).")
-                    return 0
+            print(f"Moving {', '.join(sides)} to the startup pose over {args.home_duration:.1f}s ...", flush=True)
+            error = _ramp_to_home(output, sides, args.home_duration, 1.0 / args.publish_hz)
+            print(f"  At the startup pose (max joint error {np.degrees(error):.2f} deg).", flush=True)
+            # Never build the IK baseline from the pre-move or assumed pose.
+            _sync_measured(model, data, arms, output)
+            if args.home_only:
+                for side in sides:
+                    print(f"  {side} at (deg): {np.round(np.degrees(output.read_arm_positions(side)), 2).tolist()}")
+                print("Homed. Exiting without teleoperation (--home-only).")
+                return 0
+
+        if args.hand == "sharpa" and not args.read_only:
+            hand_outputs = {
+                side: SharpaWaveRealOutput(
+                    side,
+                    speed_coeff=args.sharpa_speed_coeff,
+                    current_coeff=args.sharpa_current_coeff,
+                )
+                for side in sides
+            }
+            print(f"Sharpa Wave hands connected: {', '.join(sides)}", flush=True)
 
         if args.viewer:
             from utils.core.process_viewer import ProcessViewer
@@ -285,12 +365,15 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
         input_stream = input_factory(args)
 
         mode = "READ-ONLY (no commands are sent)" if args.read_only else "MOTION ENABLED"
-        print(f"{mode}; arm={args.arm}; grippers={list(gripper_sides) or 'off'}", flush=True)
+        print(f"{mode}; arm={args.arm}; hand={args.hand}; control-space={args.control_space}; "
+              f"grippers={list(gripper_sides) or 'off'}", flush=True)
         print("First wrist frame aligns to the current pose. Left fist 3s (AVP) or Ctrl+C stops.", flush=True)
 
-        # Gripper position at teleop start, for the hand/target/measured log.
-        ee_start = {side: data.xpos[arms[side].ee_body_id].copy() for side in sides}
-        fk_data = mujoco.MjData(model)
+        if not pose_mode:
+            ee_start = {side: data.xpos[arms[side].ee_body_id].copy() for side in sides}
+            fk_data = mujoco.MjData(model)
+        last_wrist = {}
+        anchored = set()  # Joint mode: sides whose baseline sits on the measured pose.
         period = 1.0 / args.publish_hz
         start = time.monotonic()
         last_valid_packet = 0.0
@@ -302,6 +385,11 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
             if viewer is not None and not viewer.is_running():
                 break
 
+            # Forget the old VR anchor *before* accepting the first frame after a gap.
+            for side, received_at in list(last_wrist.items()):
+                if loop_start - received_at > PACKET_TIMEOUT_S:
+                    arms[side].tracker.reset_input_reference()
+                    del last_wrist[side]
             poll = input_stream.poll_arms(
                 arms["left"], arms["right"], _quest3_pose_converter, allow_stop_gesture=True
             )
@@ -315,15 +403,34 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
 
             for side in SIDES:
                 measured = output.read_arm_positions(side)  # Raises on stale feedback.
-                if side not in sides:
+                if pose_mode or side not in sides:
                     data.qpos[arms[side].arm_dof_indices] = measured
 
             for side in sides:
                 controller = arms[side]
-                solution = controller.step_smoothed_ik(last_valid_packet, loop_start, PACKET_TIMEOUT_S)
-                if solution is None:
-                    continue  # No fresh tracking: send nothing; the controller holds.
-                controller.write_solution_to_data(solution, include_hand=True)
+                hand = controller.mapped_hand_qpos()
+                if hand is not None and side in hand_outputs:
+                    hand_outputs[side].send_hand_qpos(hand, controller.hand_joint_names)
+                if pose_mode:
+                    target_pose = _pose_target(
+                        controller, output, side, last_wrist, poll.wrist_received_at.get(side), loop_start
+                    )
+                    if target_pose is None:
+                        continue
+                    if hand is not None:
+                        data.qpos[controller.hand_dof_indices] = hand
+                else:
+                    if not controller.tracker.initialized:
+                        anchored.discard(side)
+                        continue
+                    if side not in anchored:
+                        # Each new grip starts from where the arm is, not the startup pose.
+                        controller.sync_from_joint_positions(output.read_arm_positions(side))
+                        anchored.add(side)
+                    solution = controller.step_smoothed_ik(last_valid_packet, loop_start, PACKET_TIMEOUT_S)
+                    if solution is None:
+                        continue
+                    controller.write_solution_to_data(solution, include_hand=True)
                 if args.read_only:
                     continue
                 gripper = None
@@ -331,17 +438,23 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
                     gripper = sim_gripper_to_opening(
                         controller.latest_hand_qpos[0], sim_gripper_range[side], output.gripper_range(side)
                     )
-                output.send_joints(side, solution[controller.arm_dof_indices], gripper_m=gripper)
+                if pose_mode:
+                    output.send_pose(side, target_pose, gripper_m=gripper)
+                else:
+                    output.send_joints(side, solution[controller.arm_dof_indices], gripper_m=gripper)
 
-            if not args.read_only:
+            if not pose_mode and not args.read_only:
                 for side in sides:
                     output.check_tracking(side)
             mujoco.mj_forward(model, data)
 
             if loop_start - last_log > 1.0:
-                stale = not last_valid_packet or loop_start - last_valid_packet > PACKET_TIMEOUT_S
+                stale = not last_wrist if pose_mode else loop_start - last_valid_packet > PACKET_TIMEOUT_S
                 print(f"cmd#{output.commands_sent} vr_stale={stale}", flush=True)
                 for side in sides:
+                    if pose_mode:
+                        print("  " + _pose_motion_line(arms[side], output, side), flush=True)
+                        continue
                     print("  " + _motion_line(model, fk_data, arms[side], output, side, ee_start[side]), flush=True)
                     command = output.last_command(side)
                     if command is not None:
@@ -359,15 +472,19 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
         print("\nStopped by operator.", flush=True)
     finally:
         try:
-            output.close()  # Stops the tracking task; servos stay enabled (no brakes).
+            for hand_output in hand_outputs.values():
+                hand_output.close()
         finally:
             try:
-                if input_stream is not None:
-                    input_stream.close()
+                output.close()  # Stops the tracking task; servos stay enabled (no brakes).
             finally:
-                if viewer is not None:
-                    viewer.close()
-                signal.signal(signal.SIGTERM, prev_sigterm)
+                try:
+                    if input_stream is not None:
+                        input_stream.close()
+                finally:
+                    if viewer is not None:
+                        viewer.close()
+                    signal.signal(signal.SIGTERM, prev_sigterm)
     print(f"Session ended; commands sent={output.commands_sent}.")
     return 0
 
@@ -376,25 +493,31 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ip", default=_SPEC.real_ip, help="D3 controller address")
     parser.add_argument("--arm", choices=("left", "right", "both"), default="both")
+    parser.add_argument("--control-space", choices=("pose", "joint"), default="joint",
+                        help="Teleop via local IK and joint tracking (default) or SDK pose tracking")
     parser.add_argument("--read-only", action="store_true",
-                        help="Connect and solve IK but never enable servos or send a command")
+                        help="Compute targets but never enable servos or send a command")
     parser.add_argument("--report", action="store_true",
                         help="Print controller state and an FK cross-check, then continue")
-    parser.add_argument("--home", action="store_true",
-                        help="Smoothly ramp to the forearms-forward pose before teleop "
-                             "(default: teleoperate from the current pose)")
     parser.add_argument("--home-only", action="store_true",
-                        help="Move to the startup pose and exit without VR. Implies --home")
-    parser.add_argument("--home-duration", type=float, default=6.0, help="Seconds for the --home move")
+                        help="Move to the startup pose and exit without VR")
+    parser.add_argument("--home-duration", type=float, default=3.0,
+                        help="Seconds for the startup ramp to the home pose")
     parser.add_argument("--no-gripper", action="store_true", help="Never command the grippers")
+    parser.add_argument("--hand", choices=("gripper", "sharpa"), default="gripper",
+                        help="End effector: parallel gripper (default) or Sharpa Wave hands")
+    parser.add_argument("--sharpa-speed-coeff", type=float, default=0.5,
+                        help="Sharpa Wave speed coefficient (0..1]")
+    parser.add_argument("--sharpa-current-coeff", type=float, default=0.6,
+                        help="Sharpa Wave current coefficient (0..1]")
     parser.add_argument("--viewer", action="store_true",
-                        help="Display-only MuJoCo viewer (measured joints; IK target in --read-only)")
+                        help="Measured joints, except local IK targets in --read-only --control-space joint")
     parser.add_argument("--duration", type=float, default=0.0,
                         help="Exit automatically after this many seconds (0 = run until stopped)")
 
     parser.add_argument("--publish-hz", type=float, default=50.0)
     parser.add_argument("--joint-margin", type=float, default=0.01,
-                        help="Keep commands this far inside the joint limits (radians)")
+                        help="Local joint command margin in radians (startup ramp and joint tracking only)")
     parser.add_argument("--feedback-timeout", type=float, default=0.5,
                         help="Seconds without joint feedback before the session stops")
     parser.add_argument("--state-timeout", type=float, default=5.0,
@@ -405,12 +528,12 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--rot-weight", type=float, default=ROT_WEIGHT)
     parser.add_argument("--ik-damping", type=float, default=IK_DAMPING)
     parser.add_argument("--ik-current-weight", type=float, default=IK_CURRENT_WEIGHT)
+    parser.add_argument("--ik-home-weight", type=float, default=IK_HOME_WEIGHT,
+                        help="IK penalty for deviation from the home joint angles")
     parser.add_argument("--position-deadband", type=float, default=POSITION_DEADBAND,
                         help="Ignore hand translations smaller than this (m); 0 = off, as in simulation")
     parser.add_argument("--rotation-deadband", type=float, default=ROTATION_DEADBAND_DEG,
                         help="Ignore wrist rotations smaller than this (deg); 0 = off, as in simulation")
-    parser.add_argument("--pos-gain", type=float, default=POS_GAIN,
-                        help="Per-tick fraction of the way to the translation target; 1 = no smoothing")
     parser.add_argument("--rot-gain", type=float, default=ROT_GAIN,
                         help="Per-tick fraction of the way to the rotation target; 1 = no smoothing")
 
@@ -422,18 +545,19 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--pico4-relay-host", default="127.0.0.1")
     parser.add_argument("--pico4-relay-port", type=int, default=63902)
     parser.add_argument("--pico4-broadcast-port", type=int, default=29888)
+    parser.add_argument("--pico4-input-mode", default="hand", choices=["hand", "controller"],
+                        help="Pico 4 input: bare-hand tracking (default) or controllers "
+                             "(grip = dead-man switch, trigger = gripper).")
     args = parser.parse_args(argv)
-    if args.home_only:
-        args.home = True
-    if args.read_only and args.home:
-        parser.error("--home/--home-only move the arms and cannot be combined with --read-only")
+    if args.read_only and args.home_only:
+        parser.error("--home-only moves the arms and cannot be combined with --read-only")
     for name in ("publish_hz", "feedback_timeout", "state_timeout", "home_duration"):
         if not np.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
-    for name in ("position_deadband", "rotation_deadband"):
+    for name in ("position_deadband", "rotation_deadband", "ik_current_weight", "ik_home_weight"):
         if not np.isfinite(getattr(args, name)) or getattr(args, name) < 0:
             parser.error(f"--{name.replace('_', '-')} must be non-negative")
-    for name in ("pos_gain", "rot_gain"):
+    for name in ("rot_gain",):
         if not 0 < getattr(args, name) <= 1:
             parser.error(f"--{name.replace('_', '-')} must be in (0, 1]")
     return args

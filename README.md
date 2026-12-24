@@ -17,6 +17,8 @@
 | `teleop_sim.py --robot realman_rm75b_single` | 单臂 RM75-B（落地单臂）+ 可选 Inspire | 仿真 | `--hand none`（默认）或 `inspire`；**唯一开启胶囊避碰的机器人** |
 | `teleop_rm75b_single_real.py` | 单臂 RM75-B + 可选 Inspire | 实物 | RM_API2（**非** 双臂的旧 SDK），默认只做离线检查，需显式 `--enable-motion` |
 | `teleop_sim.py --robot cvte` | CVTE CARM D3 双臂 + 平行夹爪 | 仿真 | 捏合距离控制夹爪开合 |
+| `teleop_sim.py --robot cvte --hand sharpa` | CVTE CARM D3 双臂 + Sharpa Wave 双手 | 仿真 | 每手 22 自由度，AnyDex `sharpa_hand` 重定向 |
+| `teleop_cvte_real.py --hand sharpa` | CVTE CARM D3 双臂 + Sharpa Wave 双手 | 实物 | 臂走 `carm` SDK，手走 Sharpa Wave Python SDK |
 | `teleop_cvte_real.py` | CVTE CARM D3 双臂 + 平行夹爪 | 实物 | 官方 `carm` SDK（WebSocket）→ IK → `track_*_joint`；默认从当前姿态开始 |
 
 ## RealMan + Inspire 真机入口
@@ -221,9 +223,36 @@ python example/viz/visualize.py cvte                                     # 只�
 - 初始姿态：大臂下垂、肘部 90°、小臂和夹爪朝前（`utils/robots/cvte_carm_d3.py` 的 `ARM_HOME_QPOS`）。
 - 夹爪由拇指-食指捏合距离控制：`0.02m` 全闭，`0.10m` 全开（`TeleopArmController.update_hand_from_pinch`，
   只对单自由度夹爪生效，灵巧手机器人不受影响）。
+- **IK 末端是抓取中心，不是法兰**：VR 腕姿映射到两指内侧平面中点（法兰前方 127.3 mm，场景里零质量的
+  `gripper_tcp-*` 帧体，见 `GRIPPER_TCP_OFFSET`）。转腕时夹爪绕抓取处转，而不是绕法兰甩出去。
 - 场景 `example/scene_config/scene_cvte_carm_d3.xml` 由 `tools/build_cvte_carm_d3_scene.py` 从
   `assets/arm_body/cvte_carm_d3/source/urdf/carm_d3.urdf` 生成；URDF 的 `<mimic>` 夹爪联动由场景里的
   `<equality>` 补上（MuJoCo 导入 URDF 时不会转换 mimic）。细节见 `assets/arm_body/cvte_carm_d3/README.md`。
+
+#### Sharpa Wave 灵巧手
+
+同一对 D3 臂，末端换成 Sharpa Wave 双手（每手 22 自由度）：
+
+```bash
+python example/teleop_sim.py --robot cvte --hand sharpa --input-source pico4
+```
+
+- 腕部固定链见 `assets/arm_body/cvte_carm_d3_sharpa/`（取自参考装配 `D3_Sharpa_B_Down`）：
+  末端法兰 → **工具盘**（+3.19 mm）→ **转接板**（绕 Z 180°、+14 mm）→ **Sharpa B 型法兰**（+0.5 mm）
+  → 手腕（+29 mm）→ 掌根，左右共用一个转接板零件。肘部 90° 时指尖朝前、掌心向下、拇指朝内。
+- 22 个手部关节由 AnyDex `sharpa_hand` 重定向驱动（`{avp,pico4,quest3}_sharpa_hand.yaml`），
+  输出顺序经 `CVTECArmD3SharpaSpec.hand_qpos_mapping` 对齐到场景关节顺序。捏合距离只对单自由度
+  夹爪生效，不会驱动这只手。
+- **IK 末端是手腕**（`{side}_hand_wrist`，法兰前方 17.7 mm），不是法兰：转腕时手掌绕腕关节转，
+  不会绕远在后面的法兰甩动。
+- 场景 `example/scene_config/scene_cvte_carm_d3_sharpa.xml` 由
+  `tools/build_cvte_carm_d3_sharpa_scene.py` 生成；`--check` 验证腕部链偏移、转接板 180° 时钟、
+  参考装配的前向运动学（0.000 mm）、十度食指屈曲的指尖位移和工具侧质量。
+- 机器人本体与夹爪版一样不带碰撞；臂段和底座 mesh 复用 `assets/arm_body/cvte_carm_d3/meshes/`
+  （与参考逐点一致），只新增手、转接板、法兰及螺钉/销的可见件（约 13 MB）。
+- 真机：`python example/teleop_cvte_real.py --hand sharpa --input-source pico4`。手由官方 SDK
+  （`/opt/sharpa-wave-sdk`）驱动，`--sharpa-speed-coeff`（默认 0.5）、`--sharpa-current-coeff`（默认 0.6）；
+  运行前关闭 Sharpa Pilot。pose 模式下控制器追的是法兰，手腕目标按 17.69 mm 偏移换算回法兰。
 
 ### 真机
 
@@ -251,11 +280,14 @@ python example/teleop_cvte_real.py --input-source pico4                  # Pico 
 ```
 
 行为说明：
-- 默认**从机械臂当前姿态**开始遥操；`--home` 先在 `--home-duration`（默认 6s）内平滑移到初始姿态。
-  零位（双臂垂直）是奇异位形，建议先 `--home`。
+- 每次启动都先在 `--home-duration`（默认 3s）内平滑移到初始姿态，再从那里开始遥操；
+  零位（双臂垂直）是奇异位形，所以不再支持从当前姿态直接起步。
 - 启动运动时调用 SDK `set_ready()`（清错、伺服使能、位置模式），两臂都会使能。
 - 关节角原样下发，无偏移/符号转换：厂商 `joints_bind.json` 一一对应，且已在实物上用 `--report`
   验证模型 FK 与控制器法兰位姿相差约 1.5–1.8 mm。
+- **两种控制空间都以抓取中心为准**：`--control-space joint`（默认）由本地 IK 直接把 `gripper_tcp-*`
+  解到手上，发 `track_*_joint`；`--control-space pose`（控制器自己做 IK）先用 `get_*_cart_pose`
+  把 VR 基准锚在抓取中心，再把目标换算回 SDK 要的法兰位姿下发。两种模式下转腕都是绕抓取处转。
 - 回 home 不用 SDK 的定时 `move_*_joint`：该控制器（固件 1.0.260819）拒绝其 `TASK_PVT` 任务，
   因此 home 和遥操共用同一条 `track_*_joint` 流式通道。
 - 夹爪：仅当控制器报告末端为 `gripper`（`get_*_eeff_type`）时启用捏合控制，开口度映射到控制器的
@@ -274,8 +306,10 @@ python example/teleop_cvte_real.py --input-source pico4                  # Pico 
 |------|------|------|
 | `--position-scale` | 1.0 | 手腕平移 1:1 映射到夹爪 |
 | `--position-deadband` / `--rotation-deadband` | 0 / 0 | 死区，0 表示关闭（与仿真一致） |
-| `--pos-gain` / `--rot-gain` | 0.3 / 0.3 | 每帧向目标走的比例，90% 跟上约 0.13s；1 = 不平滑 |
-| `--ema-alpha` | 0.8 | 腕部平移 EMA |
+| `--rot-gain` | 1.0 | 旋转直接采用目标姿态；平移不做逐帧平滑（与仿真一致） |
+| `--ema-alpha` | 0.8 | 腕部平移 EMA 平滑系数（与仿真一致） |
+| `--ik-current-weight` | 0.01 | IK 对关节角偏离上一帧解的惩罚权重 |
+| `--ik-home-weight` | 0.01 | IK 对关节角偏离 home 姿态的惩罚权重 |
 | `--publish-hz` | 50 | 下发频率 |
 
 运行时每秒打印诊断：手部位移、IK 目标位移、实测夹爪位移（cm），以及每个关节"上一帧指令 − 实测"（度）。
@@ -398,6 +432,7 @@ python example/teleop_real.py --controller --ee gripper
 - `--pico4-relay-port 63902` — Pico 4 relay 端口
 - `--pico4-port 63901` — Pico 4 direct 模式 TCP 端口
 - `--pico4-broadcast-port 29888` — Pico 4 direct 模式 UDP 广播端口
+- `--pico4-input-mode hand|controller` — Pico 4 输入方式：裸手追踪（默认）或手柄。手柄模式下 `grip` 键是软件死手开关（松开即停发并重新取基准），扳机驱动单自由度夹爪
 
 通用:
 - `--port 9000` — Quest 3 UDP 端口
@@ -405,7 +440,7 @@ python example/teleop_real.py --controller --ee gripper
 - `--ema-alpha 0.8` — EMA 平滑系数
 - `--rot-weight 1.0` — IK 旋转权重
 - `--ik-damping 0.001` — IK 阻尼系数
-- `--ik-current-weight 0.1` — IK 当前姿态权重
+- `--ik-current-weight 0.1` — IK 当前姿态权重（CVTE D3 真机默认 0.01）
 
 仿真专用:
 - `--robot dexforce|galbot|realman_rm75b|cvte` — 机器人本体（默认 dexforce）
@@ -458,10 +493,12 @@ vr_teleop/
 │   └── robots/
 │       ├── dexforce.py            # DexForce 关节映射、home pose、配置路径
 │       ├── cvte_carm_d3.py        # CVTE D3 关节名、home pose、控制器 IP
+│       ├── cvte_carm_d3_sharpa.py # CVTE D3 + Sharpa Wave：关节名、home pose、重定向映射
 │       └── realman_rm75b_single.py # 单臂 RM75-B 关节名、home pose、碰撞胶囊链
 ├── assets/                      # 机器人/物体模型资产
 │   ├── arm_body/dexforce/          # DexForce 本体 mesh、贴图、URDF
 │   ├── arm_body/cvte_carm_d3/      # CVTE D3 厂商 URDF + STL
+│   ├── arm_body/cvte_carm_d3_sharpa/ # D3 + Sharpa 组合 URDF、手/转接板 mesh
 │   ├── dex_hand/linker_l20/        # linker_l20 手部 URDF/MJCF、visual/collision mesh
 │   └── objects/                    # 示例物体 mesh 和预览图
 ├── example/                     # 遥操作入口和示例配置
