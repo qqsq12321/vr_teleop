@@ -14,8 +14,8 @@ if TYPE_CHECKING:
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_SCENE = ROOT_DIR / "example" / "scene_config" / "scene_cvte_carm_d3_revo3.xml"
-ANYDEX_ADAPTIVE_CONFIG_DIR = (
-    ROOT_DIR / "third_party" / "AnyDexRetarget" / "example" / "config" / "adaptive"
+ANYDEX_CONFIG_DIR = (
+    ROOT_DIR / "third_party" / "AnyDexRetarget" / "example" / "config"
 )
 
 # Same startup pose as the gripper and Sharpa pairs: elbows bent 90 deg, so the
@@ -115,16 +115,22 @@ class CVTECArmD3Revo3Spec:
         del side
         return np.asarray(ARM_HOME_QPOS, dtype=np.float64)
 
-    def hand_config_path(self, input_source: str, side: str = "right") -> Path:
+    def hand_config_path(
+        self, input_source: str, side: str = "right", optimizer: str = "vector"
+    ) -> Path:
         del side
         source = input_source if input_source in {"quest3", "avp", "pico4"} else "quest3"
-        return ANYDEX_ADAPTIVE_CONFIG_DIR / source / f"{source}_{self.retarget_hand_type}.yaml"
+        return ANYDEX_CONFIG_DIR / optimizer / source / f"{source}_{self.retarget_hand_type}.yaml"
 
-    def hand_retarget_overrides(self, input_source: str, side: str = "right") -> dict:
+    def hand_retarget_overrides(
+        self, input_source: str, side: str = "right", optimizer: str = "vector"
+    ) -> dict:
         """Retarget config fixes on top of the shared AnyDex Revo3 YAML."""
         import yaml
 
-        config = yaml.safe_load(self.hand_config_path(input_source, side).read_text(encoding="utf-8")) or {}
+        config = yaml.safe_load(
+            self.hand_config_path(input_source, side, optimizer).read_text(encoding="utf-8")
+        ) or {}
         rotation = config.get("retarget", {}).get("mediapipe_rotation", {}) or {}
         if isinstance(rotation, dict) and ({"left", "right", "default"} & set(rotation)):
             # Side-aware YAML sections (used directly by AnyDex tools such as

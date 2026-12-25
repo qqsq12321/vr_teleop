@@ -78,7 +78,7 @@ def _quest3_pose_converter(wrist_pose):
 
 
 def _make_controller(model, data, ik_data, side, args):
-    hand_config = _SPEC.hand_config_path(args.input_source, side)
+    hand_config = _SPEC.hand_config_path(args.input_source, side, optimizer=args.optimizer)
     return TeleopArmController(
         model,
         data,
@@ -87,7 +87,7 @@ def _make_controller(model, data, ik_data, side, args):
         args,
         hand_config=None if hand_config is None else str(hand_config),
         hand_retarget_overrides=(
-            _SPEC.hand_retarget_overrides(args.input_source, side)
+            _SPEC.hand_retarget_overrides(args.input_source, side, optimizer=args.optimizer)
             if hasattr(_SPEC, "hand_retarget_overrides")
             else None
         ),
@@ -738,6 +738,9 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--hand", choices=("gripper", "sharpa", "revo3"), default="gripper",
                         help="End effector: parallel gripper (default), Sharpa Wave hands, "
                              "or BrainCo Revo3 hands")
+    parser.add_argument("--optimizer", choices=("adaptive", "vector"), default=None,
+                        help="AnyDex retarget optimizer for dexterous hands "
+                             "(default: vector for revo3, adaptive otherwise)")
     parser.add_argument("--sharpa-speed-coeff", type=float, default=0.5,
                         help="Sharpa Wave speed coefficient (0..1]")
     parser.add_argument("--sharpa-current-coeff", type=float, default=0.6,
@@ -791,6 +794,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="Pico 4 input: bare-hand tracking (default) or controllers "
                              "(grip = dead-man switch, trigger = gripper).")
     args = parser.parse_args(argv)
+    if args.optimizer is None:
+        args.optimizer = "vector" if args.hand == "revo3" else "adaptive"
     if args.read_only and args.home_only:
         parser.error("--home-only moves the arms and cannot be combined with --read-only")
     if args.hand_only:

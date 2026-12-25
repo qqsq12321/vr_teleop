@@ -80,10 +80,10 @@ class CVTECArmD3Spec:
         del side
         return np.asarray(ARM_HOME_QPOS, dtype=np.float64)
 
-    def hand_config_path(self, input_source: str, side: str) -> None:
+    def hand_config_path(self, input_source: str, side: str, optimizer: str = "adaptive") -> None:
         # The single-DOF gripper is not retargeted by AnyDexRetarget; it is
         # driven by TeleopArmController.update_hand_from_pinch instead.
-        del input_source, side
+        del input_source, side, optimizer
         return None
 
     def apply_head_torso(
