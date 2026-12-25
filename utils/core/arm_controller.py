@@ -337,7 +337,7 @@ class TeleopArmController:
             current_q_weight=self.args.ik_current_weight,
             dof_indices=self.arm_dof_indices,
             home_qpos=self.arm_home_qpos,
-            home_weight=getattr(self.args, "ik_home_weight", 0.01),
+            home_weight=getattr(self.args, "ik_home_weight", 0.1),
             collision=self.collision,
             joint_limit_margin=self.joint_limit_margin,
         )
