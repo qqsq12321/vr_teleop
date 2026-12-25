@@ -24,6 +24,7 @@ Bring-up order:
     python example/teleop_cvte_real.py --read-only --report      # nothing is sent
     python example/teleop_cvte_real.py --arm left --input-source avp --avp-ip <ip>
     python example/teleop_cvte_real.py --input-source avp --avp-ip <ip>
+    python example/teleop_cvte_real.py --hand-only --hand revo3 --arm right --input-source pico4
 """
 
 from __future__ import annotations
@@ -273,6 +274,124 @@ def _raise_keyboard_interrupt(_signum, _frame) -> None:
     raise KeyboardInterrupt
 
 
+def _run_hand_only(args, *, model, data, ik_data, sides, input_factory=None) -> int:
+    """Drive only the selected dexterous hand(s); never connect to the D3 arms."""
+    arms = {side: _make_controller(model, data, ik_data, side, args) for side in sides}
+    hand_outputs = {}
+    revo3_output = None
+    input_stream = None
+    sent_count = 0
+    prev_sigterm = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    try:
+        if not args.read_only:
+            if args.hand == "sharpa":
+                hand_outputs = {
+                    side: SharpaWaveRealOutput(
+                        side,
+                        speed_coeff=args.sharpa_speed_coeff,
+                        current_coeff=args.sharpa_current_coeff,
+                    )
+                    for side in sides
+                }
+                print(f"Sharpa Wave hands connected: {', '.join(sides)}", flush=True)
+            elif args.hand == "revo3":
+                revo3_output = Revo3RealOutput(
+                    sides=sides,
+                    port=args.revo3_port,
+                    slave_ids={
+                        "left": args.revo3_left_id,
+                        "right": args.revo3_right_id,
+                    },
+                    command_timeout_ms=args.revo3_command_timeout_ms,
+                    rate_hz=args.revo3_rate_hz,
+                )
+                print(f"Revo3 hands connected: {', '.join(sides)}", flush=True)
+
+        if input_factory is None:
+            from utils.core.input_stream import TeleopInputStream
+
+            input_factory = TeleopInputStream
+        input_stream = input_factory(args)
+        try:
+            input_stream.hand_sides = sides
+        except Exception:
+            pass
+
+        mode = "READ-ONLY (no hand commands are sent)" if args.read_only else "HAND MOTION ENABLED"
+        print(f"{mode}; hand-only; arm={args.arm}; hand={args.hand}", flush=True)
+        print("Hand-only mode: D3 controller is not connected. Ctrl+C stops.", flush=True)
+
+        period = 1.0 / args.publish_hz
+        start = time.monotonic()
+        last_log = start
+        fps_start_time = start
+        loop_count = 0
+        last_input_count = 0
+        last_send_count = 0
+        while True:
+            loop_start = time.monotonic()
+            if args.duration and loop_start - start >= args.duration:
+                break
+            poll = input_stream.poll_arms(
+                arms.get("left"), arms.get("right"), _quest3_pose_converter,
+                allow_stop_gesture=True,
+            )
+            if poll.stop_requested:
+                print("\nStop gesture detected.", flush=True)
+                break
+
+            for side in sides:
+                if args.read_only:
+                    continue
+                controller = arms[side]
+                hand = controller.mapped_hand_qpos()
+                if hand is None:
+                    continue
+                if revo3_output is not None:
+                    revo3_output.send_hand_qpos(side, hand, controller.hand_joint_names)
+                    sent_count += 1
+                elif side in hand_outputs:
+                    hand_outputs[side].send_hand_qpos(hand, controller.hand_joint_names)
+                    sent_count += 1
+
+            loop_count += 1
+            if loop_start - last_log > 1.0:
+                elapsed = loop_start - fps_start_time
+                if elapsed > 0:
+                    input_count = getattr(input_stream, "hand_update_count", 0)
+                    print(
+                        f"Hand-only FPS: {loop_count / elapsed:.1f}"
+                        f"  |  Input FPS: {(input_count - last_input_count) / elapsed:.1f}"
+                        f"  |  Hand Send FPS: {(sent_count - last_send_count) / elapsed:.1f}",
+                        flush=True,
+                    )
+                loop_count = 0
+                last_input_count = input_count
+                last_send_count = sent_count
+                fps_start_time = loop_start
+                last_log = loop_start
+
+            remaining = period - (time.monotonic() - loop_start)
+            if remaining > 0:
+                time.sleep(remaining)
+    except KeyboardInterrupt:
+        print("\nStopped by operator.", flush=True)
+    finally:
+        try:
+            for hand_output in hand_outputs.values():
+                hand_output.close()
+        finally:
+            try:
+                if revo3_output is not None:
+                    revo3_output.close()
+            finally:
+                if input_stream is not None:
+                    input_stream.close()
+                signal.signal(signal.SIGTERM, prev_sigterm)
+    print(f"Hand-only session ended; hand sends={sent_count}.")
+    return 0
+
+
 def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_factory=None) -> int:
     import mujoco
 
@@ -288,6 +407,12 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
     mujoco.mj_forward(model, data)
     sides = SIDES if args.arm == "both" else (args.arm,)
     pose_mode = args.control_space == "pose"
+
+    if getattr(args, "hand_only", False):
+        return _run_hand_only(
+            args, model=model, data=data, ik_data=ik_data, sides=sides,
+            input_factory=input_factory,
+        )
 
     output = output_factory(
         args.ip,
@@ -388,6 +513,11 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
 
             input_factory = TeleopInputStream
         input_stream = input_factory(args)
+        # Hand retargeting only runs for the arms this session drives.
+        try:
+            input_stream.hand_sides = sides
+        except Exception:
+            pass
 
         mode = "READ-ONLY (no commands are sent)" if args.read_only else "MOTION ENABLED"
         print(f"{mode}; arm={args.arm}; hand={args.hand}; control-space={args.control_space}; "
@@ -440,6 +570,7 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
         control_frame_count = 0
         last_input_count = 0
         last_send_count = 0
+        timing = {"poll": 0.0, "read": 0.0, "ik": 0.0, "send": 0.0}
         while True:
             loop_start = time.monotonic()
             if args.duration and loop_start - start >= args.duration:
@@ -452,9 +583,11 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
                 if loop_start - received_at > PACKET_TIMEOUT_S:
                     arms[side].tracker.reset_input_reference()
                     del last_wrist[side]
+            _t0 = time.monotonic()
             poll = input_stream.poll_arms(
                 arms["left"], arms["right"], _quest3_pose_converter, allow_stop_gesture=True
             )
+            timing["poll"] += time.monotonic() - _t0
             if poll.stop_requested:
                 print("\nStop gesture detected.", flush=True)
                 break
@@ -463,11 +596,14 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
             if output.fault:
                 raise CVTEError(output.fault)
 
+            _t0 = time.monotonic()
             for side in SIDES:
                 measured = output.read_arm_positions(side)  # Raises on stale feedback.
                 if pose_mode or side not in sides:
                     data.qpos[arms[side].arm_dof_indices] = measured
+            timing["read"] += time.monotonic() - _t0
 
+            _t0 = time.monotonic()
             for side in sides:
                 controller = arms[side]
                 hand = controller.mapped_hand_qpos()
@@ -498,10 +634,13 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
                     gripper = sim_gripper_to_opening(
                         controller.latest_hand_qpos[0], sim_gripper_range[side], output.gripper_range(side)
                     )
+                _t1 = time.monotonic()
                 if pose_mode:
                     output.send_pose(side, target_pose, gripper_m=gripper)
                 else:
                     output.send_joints(side, solution[controller.arm_dof_indices], gripper_m=gripper)
+                timing["send"] += time.monotonic() - _t1
+            timing["ik"] += time.monotonic() - _t0
 
             if not pose_mode and not args.read_only:
                 for side in sides:
@@ -515,11 +654,17 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
                     control_fps = control_frame_count / elapsed
                     input_fps = (input_count - last_input_count) / elapsed
                     send_fps = (hand_send_count[0] - last_send_count) / elapsed
+                    frames = max(1, int(round(control_fps * elapsed)))
                     print(
                         f"Control FPS: {control_fps:.1f}  |  Input FPS: {input_fps:.1f}"
-                        f"  |  Hand Send FPS: {send_fps:.1f}",
+                        f"  |  Hand Send FPS: {send_fps:.1f}"
+                        f"  |  ms/loop poll={timing['poll'] * 1000 / frames:.1f}"
+                        f" read={timing['read'] * 1000 / frames:.1f}"
+                        f" ik={timing['ik'] * 1000 / frames:.1f}"
+                        f" send={timing['send'] * 1000 / frames:.1f}",
                         flush=True,
                     )
+                    timing = {key: 0.0 for key in timing}
                     control_frame_count = 0
                     last_input_count = input_count
                     last_send_count = hand_send_count[0]
@@ -585,6 +730,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="Print controller state and an FK cross-check, then continue")
     parser.add_argument("--home-only", action="store_true",
                         help="Move to the startup pose and exit without VR")
+    parser.add_argument("--hand-only", action="store_true",
+                        help="Drive only the dexterous hand(s): skip the D3 connection and arm motion")
     parser.add_argument("--home-duration", type=float, default=3.0,
                         help="Seconds for the startup ramp to the home pose")
     parser.add_argument("--no-gripper", action="store_true", help="Never command the grippers")
@@ -646,6 +793,15 @@ def _parse_args(argv=None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.read_only and args.home_only:
         parser.error("--home-only moves the arms and cannot be combined with --read-only")
+    if args.hand_only:
+        if args.hand == "gripper":
+            parser.error("--hand-only requires --hand sharpa or --hand revo3")
+        if args.home_only:
+            parser.error("--hand-only cannot be combined with --home-only")
+        if args.report:
+            parser.error("--report reads the D3 controller and cannot be combined with --hand-only")
+        if args.viewer:
+            parser.error("--viewer is not supported with --hand-only")
     for name in ("publish_hz", "feedback_timeout", "state_timeout", "home_duration"):
         if not np.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")

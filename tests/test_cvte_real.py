@@ -542,6 +542,70 @@ def test_runner_drives_revo3_hands_and_both_arms(monkeypatch, space):
         assert by_side[side] == pytest.approx(expected, abs=1e-12)
 
 
+def test_runner_hand_only_skips_arms_and_drives_revo3(monkeypatch):
+    sent = []
+    created = []
+
+    class FakeRevo3:
+        def __init__(self, *, sides=("left", "right"), **kwargs):
+            created.append((tuple(sides), kwargs))
+            self.closed = False
+
+        def send_hand_qpos(self, side, qpos, joint_names):
+            from utils.adapters.output.revo3_real import revo3_positions
+            sent.append((side, revo3_positions(qpos, joint_names)))
+
+        def close(self):
+            self.closed = True
+
+    class HandOnlyInput:
+        def __init__(self, args):
+            self.frame = 0
+
+        def poll_arms(self, left_arm, right_arm, converter, *, allow_stop_gesture=False):
+            self.frame += 1
+            for arm in (left_arm, right_arm):
+                if arm is not None:
+                    arm.latest_hand_qpos = np.arange(21, dtype=np.float64) * 0.01
+            now = time.monotonic()
+            return InputPollResult(
+                saw_valid_data=True,
+                wrist_received_at={"left": now, "right": now},
+            )
+
+        def close(self):
+            pass
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("hand-only must not construct CVTERealOutput")
+
+    monkeypatch.setattr(runner, "Revo3RealOutput", FakeRevo3)
+    args = runner._parse_args([
+        "--hand-only", "--hand", "revo3", "--arm", "right",
+        "--input-source", "pico4", "--duration", "0.3",
+    ])
+    try:
+        assert runner.run(args, output_factory=boom, input_factory=HandOnlyInput) == 0
+    finally:
+        runner._SPEC = runner._SPECS["gripper"]
+
+    assert created and created[0][0] == ("right",)
+    assert sent and all(side == "right" for side, _ in sent)
+
+
+def test_parse_args_hand_only_validation():
+    args = runner._parse_args(["--hand-only", "--hand", "revo3", "--arm", "right"])
+    assert args.hand_only is True
+    for extra in (
+        [],
+        ["--hand", "revo3", "--home-only"],
+        ["--hand", "revo3", "--report"],
+        ["--hand", "revo3", "--viewer"],
+    ):
+        with pytest.raises(SystemExit):
+            runner._parse_args(["--hand-only", *extra])
+
+
 def test_runner_read_only_revo3_never_connects_hands(monkeypatch):
     connected = []
 

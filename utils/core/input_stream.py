@@ -134,9 +134,10 @@ class TeleopInputStream:
     def _ensure_pico4_hand_thread(self, left_arm, right_arm) -> None:
         if getattr(self, "_hand_thread", None) is not None or self.pico4_input is None:
             return
+        active_sides = getattr(self, "hand_sides", None)
         arms = tuple(
             (arm, side) for arm, side in ((left_arm, "left"), (right_arm, "right"))
-            if arm is not None
+            if arm is not None and (active_sides is None or side in active_sides)
         )
         if not arms:
             return
@@ -164,8 +165,9 @@ class TeleopInputStream:
                 if arm.update_hand_from_mediapipe(points):
                     self.hand_update_count += 1
                     updated = True
-            if not updated:
-                time.sleep(0.001)
+            # Yield the GIL between solves: NLopt holds it for the whole
+            # solve, which otherwise starves the arm loop (ik=60ms/loop).
+            time.sleep(0.004)
 
     # Grip below this counts as released: the arm holds, and the next sample
     # re-anchors the tracker so re-gripping does not snap the arm.

@@ -301,6 +301,9 @@ python example/teleop_cvte_real.py --hand revo3 --home-only
 
 # 3. 双臂 + Revo3 双手遥操
 python example/teleop_cvte_real.py --hand revo3 --input-source pico4
+
+# 4. 只运行右手（不连接 D3、不使能机械臂）
+python example/teleop_cvte_real.py --hand-only --hand revo3 --arm right --input-source pico4
 ```
 
 行为说明：
