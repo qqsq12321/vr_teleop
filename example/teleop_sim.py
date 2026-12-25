@@ -36,6 +36,7 @@ from utils.core.quaternion import (
     transform_vr_to_robot_pose,
 )
 from utils.robots.cvte_carm_d3 import CVTECArmD3Spec
+from utils.robots.cvte_carm_d3_revo3 import CVTECArmD3Revo3Spec
 from utils.robots.cvte_carm_d3_sharpa import CVTECArmD3SharpaSpec
 from utils.robots.dexforce import DexForceSpec
 from utils.robots.galbot import GalbotInspireSpec
@@ -58,6 +59,7 @@ _REALMAN_RM75B_SINGLE_SPEC = RealManRM75BSingleSpec()
 _REALMAN_RM75B_SINGLE_INSPIRE_SPEC = RealManRM75BSingleInspireSpec()
 _CVTE_CARM_D3_SPEC = CVTECArmD3Spec()
 _CVTE_CARM_D3_SHARPA_SPEC = CVTECArmD3SharpaSpec()
+_CVTE_CARM_D3_REVO3_SPEC = CVTECArmD3Revo3Spec()
 
 
 _DEFAULT_HANDS = {
@@ -75,6 +77,9 @@ _HAND_ALIASES = {
     "gripper": "gripper",
     "sharpa": "sharpa",
     "sharpa_wave": "sharpa",
+    "revo3": "revo3",
+    "revo3_hand": "revo3",
+    "brainco_revo3": "revo3",
     # Arm-only: teleoperation drives the flange and nothing beyond it.
     "none": "none",
 }
@@ -87,6 +92,7 @@ _ROBOT_HAND_SPECS = {
     ("realman_rm75b_single", "inspire"): _REALMAN_RM75B_SINGLE_INSPIRE_SPEC,
     ("cvte", "gripper"): _CVTE_CARM_D3_SPEC,
     ("cvte", "sharpa"): _CVTE_CARM_D3_SHARPA_SPEC,
+    ("cvte", "revo3"): _CVTE_CARM_D3_REVO3_SPEC,
 }
 _ALL_SIDES = ("left", "right")
 
@@ -460,8 +466,9 @@ def main() -> None:
             "(a single-DOF parallel gripper driven by VR pinch distance, not "
             "AnyDexRetarget), and none for realman_rm75b_single (arm only). "
             "realman_rm75b also accepts linker_l20; realman_rm75b_single also "
-            "accepts inspire; cvte also accepts sharpa (Sharpa Wave pair, "
-            "retargeted through AnyDexRetarget)."
+            "accepts inspire; cvte also accepts sharpa (Sharpa Wave pair) "
+            "and revo3 (BrainCo Revo3 pair), both retargeted through "
+            "AnyDexRetarget."
         ),
     )
     parser.add_argument(

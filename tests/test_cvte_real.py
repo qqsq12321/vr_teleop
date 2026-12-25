@@ -28,6 +28,16 @@ MOTION_CALLS = {"set_ready", "track_left_joint", "track_right_joint", "track_lef
                 "move_left_joint", "move_right_joint", "task_stop"}
 
 
+class _FakeSingleArm:
+    def __init__(self, bot):
+        self.bot = bot
+
+    def set_ready(self):
+        self.bot._record("set_ready")
+        self.bot.servo, self.bot.fsm_state = 1, "POSITION"
+        return 1
+
+
 class FakeDualBot:
     """The subset of ``carm.CArmDualBot`` the adapter uses, with recorded calls."""
 
@@ -43,6 +53,8 @@ class FakeDualBot:
                      for side in ("left", "right")}
         self.joint_cbks = {}
         self.error_cbks = {}
+        self._left = _FakeSingleArm(self)
+        self._right = _FakeSingleArm(self)
         self._stop = threading.Event()
         if push_thread:
             threading.Thread(target=self._push_loop, daemon=True).start()
@@ -276,7 +288,7 @@ def test_close_after_motion_stops_task_but_keeps_servos(model):
 
 def test_enable_motion_requires_position_mode(model):
     output, bot = _output(model)
-    bot.set_ready = lambda: (bot._record("set_ready"), 1)[1]  # Acknowledged but never ready.
+    bot._left.set_ready = lambda: (bot._record("set_ready"), 1)[1]  # Acknowledged but never ready.
     with pytest.raises(CVTEError, match="not ready"):
         output.enable_motion()
 
@@ -463,3 +475,104 @@ def test_runner_drives_sharpa_hands_and_both_arms(monkeypatch, space):
     assert positions["thumb_CMC_FE"] == pytest.approx(0.17)
     assert positions["thumb_DIP"] == pytest.approx(0.21)
     assert positions["pinky_CMC_FE"] == pytest.approx(0.08)
+
+
+@pytest.mark.parametrize("space", ["pose", "joint"])
+def test_runner_drives_revo3_hands_and_both_arms(monkeypatch, space):
+    sent = []
+    created = []
+
+    class FakeRevo3:
+        def __init__(self, *, sides=("left", "right"), **kwargs):
+            created.append((tuple(sides), kwargs))
+            self.closed = False
+
+        def send_hand_qpos(self, side, qpos, joint_names):
+            from utils.adapters.output.revo3_real import revo3_positions
+            sent.append((side, revo3_positions(qpos, joint_names)))
+
+        def close(self):
+            self.closed = True
+
+    class HandInput(FakeInput):
+        def poll_arms(self, left_arm, right_arm, converter, *, allow_stop_gesture=False):
+            result = super().poll_arms(left_arm, right_arm, converter)
+            for arm in (left_arm, right_arm):
+                arm.latest_hand_qpos = np.arange(21, dtype=np.float64) * 0.01
+            return result
+
+    monkeypatch.setattr(runner, "Revo3RealOutput", FakeRevo3)
+    bots = []
+
+    def factory(ip, **kwargs):
+        def make_bot(address):
+            bots.append(FakeDualBot(address, push_thread=True))
+            return bots[-1]
+
+        return CVTERealOutput(ip, factory=make_bot, **kwargs)
+
+    args = runner._parse_args(["--hand", "revo3", "--control-space", space, "--duration", "0.3"])
+    try:
+        assert runner.run(args, output_factory=factory, input_factory=HandInput) == 0
+    finally:
+        runner._SPEC = runner._SPECS["gripper"]
+
+    names = {name for name, _ in bots[0].calls}
+    assert {f"track_left_{space}", f"track_right_{space}"} <= names
+    assert created and created[0][0] == ("left", "right")
+    kwargs = created[0][1]
+    assert kwargs["port"] is None
+    assert kwargs["slave_ids"] == {"left": None, "right": None}
+    assert kwargs["command_timeout_ms"] == 200
+    assert kwargs["rate_hz"] == 50.0
+
+    by_side = dict(sent)
+    assert set(by_side) == {"left", "right"}
+    # spec.hand_qpos_mapping turns latest_hand_qpos arange(21)*0.01 into the
+    # scene order [middle, thumb, index, ring, little]; the SDK order is
+    # little, ring, middle, index, thumb (CMC flex, MCP, IP, CMC abd, CMC rot).
+    expected = np.degrees([
+        0.04, 0.05, 0.06, 0.07,
+        0.12, 0.13, 0.14, 0.15,
+        0.08, 0.09, 0.10, 0.11,
+        0.00, 0.01, 0.02, 0.03,
+        0.18, 0.19, 0.20, 0.16, 0.17,
+    ])
+    for side in ("left", "right"):
+        assert by_side[side] == pytest.approx(expected, abs=1e-12)
+
+
+def test_runner_read_only_revo3_never_connects_hands(monkeypatch):
+    connected = []
+
+    class BoomRevo3:
+        def __init__(self, **_kwargs):
+            connected.append(True)
+            raise AssertionError("read-only must not connect Revo3 hands")
+
+    monkeypatch.setattr(runner, "Revo3RealOutput", BoomRevo3)
+    try:
+        _run(["--read-only", "--hand", "revo3", "--duration", "0.2"])
+    finally:
+        runner._SPEC = runner._SPECS["gripper"]
+    assert connected == []
+
+
+def test_parse_args_revo3_options_and_validation():
+    args = runner._parse_args([
+        "--hand", "revo3",
+        "--revo3-port", "/dev/ttyUSB0",
+        "--revo3-left-id", "0x7E",
+        "--revo3-right-id", "127",
+        "--revo3-command-timeout-ms", "250",
+        "--revo3-rate-hz", "100",
+    ])
+    assert args.hand == "revo3"
+    assert args.revo3_port == "/dev/ttyUSB0"
+    assert (args.revo3_left_id, args.revo3_right_id) == (126, 127)
+    assert args.revo3_command_timeout_ms == 250
+    assert args.revo3_rate_hz == 100.0
+    with pytest.raises(SystemExit):
+        runner._parse_args(["--revo3-rate-hz", "50", "--revo3-command-timeout-ms", "10"])
+    with pytest.raises(SystemExit):
+        runner._parse_args(["--revo3-left-id", "300"])

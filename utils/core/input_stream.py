@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 import time
 
 import numpy as np
@@ -36,6 +37,12 @@ class TeleopInputStream:
         # Pico 4 either streams bare-hand tracking (default) or controller
         # state; the controller path is the only one with a dead-man grip.
         self.pico4_input_mode = getattr(args, "pico4_input_mode", "hand")
+        # Pico hand retargeting runs in its own tight thread (like AnyDex
+        # teleop_real) instead of sharing the arm control loop, so the LP
+        # filter is updated at a steady high rate independent of arm IK.
+        self._hand_thread = None
+        self._hand_thread_stop = threading.Event()
+        self.hand_update_count = 0
 
         if args.input_source == "avp":
             from utils.adapters.input.avp import AVPInput
@@ -89,11 +96,10 @@ class TeleopInputStream:
                 return self._poll_pico4_controllers(
                     left_arm, right_arm, result, allow_stop_gesture
                 )
+            self._ensure_pico4_hand_thread(left_arm, right_arm)
             for arm, side in ((left_arm, "left"), (right_arm, "right")):
                 if arm is None:
                     continue
-                if arm.update_hand_from_mediapipe(self.pico4_input.get_landmarks_mediapipe(side)):
-                    result.saw_valid_data = True
                 if arm.update_hand_from_pinch(self.pico4_input.get_pinch_distance(side)):
                     result.saw_valid_data = True
                 wrist, received_at = self.pico4_input.get_wrist_sample(side)
@@ -124,6 +130,42 @@ class TeleopInputStream:
                 result.wrist_received_at[side] = time.monotonic()
                 result.saw_valid_data = True
         return result
+
+    def _ensure_pico4_hand_thread(self, left_arm, right_arm) -> None:
+        if getattr(self, "_hand_thread", None) is not None or self.pico4_input is None:
+            return
+        arms = tuple(
+            (arm, side) for arm, side in ((left_arm, "left"), (right_arm, "right"))
+            if arm is not None
+        )
+        if not arms:
+            return
+        if getattr(self, "_hand_thread_stop", None) is None:
+            self._hand_thread_stop = threading.Event()
+        self._hand_thread = threading.Thread(
+            target=self._pico4_hand_loop,
+            args=(arms,),
+            name="pico4-hand-retarget",
+            daemon=True,
+        )
+        self._hand_thread.start()
+
+    def _pico4_hand_loop(self, arms) -> None:
+        # Mirror AnyDex teleop_real: keep re-solving the latest landmarks so
+        # the retargeter's low-pass filter advances at a steady solver-limited
+        # cadence (~150 Hz) instead of only when a new Pico frame arrives
+        # (~90 Hz with gaps up to 40 ms), which made the hand feel laggy.
+        while not self._hand_thread_stop.is_set():
+            updated = False
+            for arm, side in arms:
+                points = self.pico4_input.get_landmarks_mediapipe(side)
+                if points is None:
+                    continue
+                if arm.update_hand_from_mediapipe(points):
+                    self.hand_update_count += 1
+                    updated = True
+            if not updated:
+                time.sleep(0.001)
 
     # Grip below this counts as released: the arm holds, and the next sample
     # re-anchors the tracker so re-gripping does not snap the arm.
@@ -165,6 +207,12 @@ class TeleopInputStream:
         return self.pico4_input.get_head_pose()
 
     def close(self) -> None:
+        stop = getattr(self, "_hand_thread_stop", None)
+        if stop is not None:
+            stop.set()
+        thread = getattr(self, "_hand_thread", None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
         if self.sock is not None:
             self.sock.close()
         if self.pico4_input is not None:

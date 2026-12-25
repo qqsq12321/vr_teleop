@@ -15,6 +15,7 @@ realman = ["PyYAML>=6.0"]
 # path needs it; simulation and the legacy dual-arm path (which uses the
 # vendored SDK under third_party/realman_api) do not.
 rm75b-single = ["PyYAML>=6.0", "Robotic_Arm>=1.1.6"]
+revo3 = ["bc-revo3-sdk>=2.2.1,<3"]
 test = ["pytest>=8.0"]
 
 [build-system]

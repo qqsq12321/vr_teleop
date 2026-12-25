@@ -23,6 +23,8 @@ _SCENE_ALIASES = {
     "realman_l20": "example/scene_config/scene_realman_rm75b_l20.xml",
     "cvte": "example/scene_config/scene_cvte_carm_d3.xml",
     "cvte_carm_d3": "example/scene_config/scene_cvte_carm_d3.xml",
+    "cvte_revo3": "example/scene_config/scene_cvte_carm_d3_revo3.xml",
+    "cvte_carm_d3_revo3": "example/scene_config/scene_cvte_carm_d3_revo3.xml",
 }
 
 

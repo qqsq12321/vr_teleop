@@ -143,7 +143,7 @@ class CVTERealOutput:
     def wait_for_feedback(self, timeout_s: float = 2.0) -> bool:
         deadline = self.clock() + timeout_s
         while self.clock() <= deadline:
-            if all(self._fresh(side) for side in SIDES):
+            if all(self._fresh(side) for side in self.sides):
                 return True
             time.sleep(0.02)
         return False
@@ -211,7 +211,7 @@ class CVTERealOutput:
             return [f"not connected to {self.ip}"]
         if self._fault:
             problems.append(self._fault)
-        for side in SIDES:
+        for side in self.sides:
             status = self.status(side)
             if status.get("arm_dof", DOF) != DOF:
                 problems.append(f"{side}: controller reports {status.get('arm_dof')} DOF, expected {DOF}")
@@ -283,9 +283,18 @@ class CVTERealOutput:
                 raise CVTEError("Not connected")
             if self._fault:
                 raise CVTEError(f"Latched fault: {self._fault}")
-            if self._bot.set_ready() != 1:
-                raise CVTEError("set_ready failed (servo enable / POSITION mode)")
             for side in self.sides:
+                single = getattr(self._bot, f"_{side}", None)
+                if single is not None and hasattr(single, "set_ready"):
+                    result = single.set_ready()
+                else:
+                    result = self._bot.set_ready()
+                if result != 1:
+                    status = self.status(side)
+                    raise CVTEError(
+                        f"{side}: set_ready failed (servo={status.get('servo')}, "
+                        f"fsm_state={status.get('fsm_state')!r}, state={status.get('state')})"
+                    )
                 status = self.status(side)
                 if status.get("servo") != 1 or status.get("fsm_state") != "POSITION":
                     raise CVTEError(

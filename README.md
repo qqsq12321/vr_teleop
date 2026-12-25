@@ -18,7 +18,9 @@
 | `teleop_rm75b_single_real.py` | 单臂 RM75-B + 可选 Inspire | 实物 | RM_API2（**非** 双臂的旧 SDK），默认只做离线检查，需显式 `--enable-motion` |
 | `teleop_sim.py --robot cvte` | CVTE CARM D3 双臂 + 平行夹爪 | 仿真 | 捏合距离控制夹爪开合 |
 | `teleop_sim.py --robot cvte --hand sharpa` | CVTE CARM D3 双臂 + Sharpa Wave 双手 | 仿真 | 每手 22 自由度，AnyDex `sharpa_hand` 重定向 |
+| `teleop_sim.py --robot cvte --hand revo3` | CVTE CARM D3 双臂 + 强脑 Revo3 双手 | 仿真 | 每手 21 自由度，AnyDex `revo3_hand` 重定向 |
 | `teleop_cvte_real.py --hand sharpa` | CVTE CARM D3 双臂 + Sharpa Wave 双手 | 实物 | 臂走 `carm` SDK，手走 Sharpa Wave Python SDK |
+| `teleop_cvte_real.py --hand revo3` | CVTE CARM D3 双臂 + 强脑 Revo3 双手 | 实物 | 臂走 `carm` SDK，手走 `bc-revo3-sdk` Servo 流控 |
 | `teleop_cvte_real.py` | CVTE CARM D3 双臂 + 平行夹爪 | 实物 | 官方 `carm` SDK（WebSocket）→ IK → `track_*_joint`；默认从当前姿态开始 |
 
 ## RealMan + Inspire 真机入口
@@ -254,6 +256,65 @@ python example/teleop_sim.py --robot cvte --hand sharpa --input-source pico4
   （`/opt/sharpa-wave-sdk`）驱动，`--sharpa-speed-coeff`（默认 0.5）、`--sharpa-current-coeff`（默认 0.6）；
   运行前关闭 Sharpa Pilot。pose 模式下控制器追的是法兰，手腕目标按 17.69 mm 偏移换算回法兰。
 
+#### 强脑 Revo3 灵巧手
+
+同一对 D3 臂，末端换成 BrainCo Revo3 双手（每手 21 自由度），支持仿真和真机：
+
+```bash
+python example/teleop_sim.py --robot cvte --hand revo3 --input-source pico4
+python example/viz/visualize.py cvte_revo3
+```
+
+- 资产来自 BrainCo 官方描述仓库 `revo3_system`（`assets/dex_hand/revo3_hand/`，Apache-2.0）。
+  每手 21 个独立转动关节：四指 MPR/MCP/PIP/DIP，拇指 CMP/CMR/MCP/PIP/DIP，无 mimic 关节。
+- 腕部安装：末端法兰 → D3 工具盘（+3.19 mm）→ 绕 Z 180° → Revo3 手 base。
+  没有提供 Revo3 专用转接板，因此手直接坐在工具盘上；肘部 90° 时指尖朝前、掌心向下、拇指朝内。
+- 21 个手部关节由 AnyDex `revo3_hand` 重定向驱动（`{avp,pico4,quest3}_revo3_hand.yaml`）。
+  Pinocchio/AnyDex 的关节顺序按手指字母序（index、little、middle、ring、thumb），
+  输出顺序经 `CVTECArmD3Revo3Spec.hand_qpos_mapping` 对齐到场景关节顺序。
+  `segment_scaling` 暂沿用 Sharpa 的初始配置，尚无 Revo3 实测标定数据。
+- **IK 末端是手 base**（`{side}_hand_base_link`，法兰前方 3.19 mm），不是法兰。
+- 场景 `example/scene_config/scene_cvte_carm_d3_revo3.xml` 由
+  `tools/build_cvte_carm_d3_revo3_scene.py` 生成，同时把 D3 臂与 Revo3 URDF 合并成
+  `assets/arm_body/cvte_carm_d3_revo3/source/urdf/D3_Revo3.urdf`；`--check` 验证安装偏移/180° 时钟、
+  初始姿态（指尖朝前、掌心向下、拇指朝内、左右镜像）和十度食指屈曲方向。
+- 机器人本体与夹爪版一样不带碰撞；臂段 mesh 复用 `assets/arm_body/cvte_carm_d3/meshes/`。
+
+**真机（`--hand revo3`）**
+
+前置：
+- 在 `vr_teleop` 环境安装官方 SDK：`pip install bc-revo3-sdk==2.2.1`（或 `bash python/install_whl.sh 2.2.1`）。
+  `teleop_sim.py` 不需要该 SDK；真机入口按需导入。
+- 两只 Revo3 手通过 SDK 支持的 Modbus RTU / CANFD 适配器连接，Linux 需要对应串口或设备的读写权限；
+  启动前关闭占用同一端口的程序和厂商上位机。
+- 默认从站 ID 为左手 `126`、右手 `127`；后端优先按设备上报的手侧匹配，也可用
+  `--revo3-left-id` / `--revo3-right-id`（支持 `0x` 十六进制）显式指定，`--revo3-port` 指定端口
+  （默认自动探测）。
+- 上电自动校准会让手指运动：启动前清空手部活动范围，并确保能随时切断动力电源。
+
+```bash
+# 1. 先检查 D3 控制链路（不使能手）
+python example/teleop_cvte_real.py --read-only --report
+
+# 2. 只让双臂回到初始姿态后退出（此时还不连接 Revo3 手）
+python example/teleop_cvte_real.py --hand revo3 --home-only
+
+# 3. 双臂 + Revo3 双手遥操
+python example/teleop_cvte_real.py --hand revo3 --input-source pico4
+```
+
+行为说明：
+- 手部目标由 AnyDex `revo3_hand` 重定向得到，按名称从场景关节顺序（弧度）映射到 SDK 逻辑关节
+  `J0..J20`（度）；拇指按官方关节表映射：URDF `CMP/CMR` → `J19/J20`，
+  `MCP/PIP/DIP` → `J16/J17/J18`。
+- 每个选中的手通过 `ServoSession.send_position` 以 `--revo3-rate-hz`（默认 50 Hz）持续下发最新目标，
+  超时 `--revo3-command-timeout-ms`（默认 200 ms，必须不小于一个下发周期）。目标不做限位裁剪或余量处理。
+- 连接后直接读取当前关节位置作为初始目标并开始下发；不做健康预检、周期健康检查、手侧/布局校验或故障锁存。
+- 退出时关闭 Servo 会话、手和 Manager；双臂只停止跟踪任务、保持伺服使能（D3 无抱闸），
+  灵巧手目标保持/停止行为由固件决定，退出后请确认实际状态。
+- `--control-space pose` 与 `joint` 都可用；pose 模式同样按 `HAND_MOUNT_OFFSET = 3.19 mm`
+  把手 base 目标换算回法兰。
+
 ### 真机
 
 前置：
@@ -282,7 +343,7 @@ python example/teleop_cvte_real.py --input-source pico4                  # Pico 
 行为说明：
 - 每次启动都先在 `--home-duration`（默认 3s）内平滑移到初始姿态，再从那里开始遥操；
   零位（双臂垂直）是奇异位形，所以不再支持从当前姿态直接起步。
-- 启动运动时调用 SDK `set_ready()`（清错、伺服使能、位置模式），两臂都会使能。
+- 启动运动时只对 `--arm` 选中的手臂调用 `set_ready()`（清错、伺服使能、位置模式），未选中的手臂不会使能。
 - 关节角原样下发，无偏移/符号转换：厂商 `joints_bind.json` 一一对应，且已在实物上用 `--report`
   验证模型 FK 与控制器法兰位姿相差约 1.5–1.8 mm。
 - **两种控制空间都以抓取中心为准**：`--control-space joint`（默认）由本地 IK 直接把 `gripper_tcp-*`
@@ -353,6 +414,7 @@ git submodule update --init --recursive
 ### 额外依赖（按功能）
 
 - **Apple Vision Pro 输入**: `avp-stream>=2.50.0` (`pip install avp-stream`)
+- **CVTE + Revo3 真机手**: `bc-revo3-sdk>=2.2.1,<3` (`pip install bc-revo3-sdk==2.2.1`)
 - **DexForce 实物后端**: `utils/adapters/output/dexforce_real.py` 仍是未接 SDK 的占位实现；`teleop_real.py` 已改用于 RealMan。
 - **CVTE CARM D3 实物**: `carm`（`pip install carm`），装在 `vr_teleop` 环境；仿真和单元测试不需要它。
 
@@ -444,8 +506,9 @@ python example/teleop_real.py --controller --ee gripper
 
 仿真专用:
 - `--robot dexforce|galbot|realman_rm75b|cvte` — 机器人本体（默认 dexforce）
-- `--hand inspire|linker_l20|gripper` — 末端执行器；默认 dexforce 配 linker_l20，galbot/realman_rm75b 配 inspire，
-  cvte 配 gripper（单自由度平行夹爪，由捏合距离驱动）。`realman_rm75b` 额外支持 `linker_l20`
+- `--hand inspire|linker_l20|gripper|sharpa|revo3` — 末端执行器；默认 dexforce 配 linker_l20，galbot/realman_rm75b 配 inspire，
+  cvte 配 gripper（单自由度平行夹爪，由捏合距离驱动）。`realman_rm75b` 额外支持 `linker_l20`；
+  `cvte` 额外支持 `sharpa`（Sharpa Wave）和 `revo3`（强脑 Revo3）
 - `--scene path/to/scene.xml` — 覆盖默认场景（默认按 `--robot`/`--hand` 选择）
 - `--hand-config path/to/config.yaml` — 指定手部重定向配置文件
 
@@ -489,17 +552,22 @@ vr_teleop/
 │   │   └── output/
 │   │       ├── mujoco_sim.py
 │   │       ├── dexforce_real.py
-│   │       └── cvte_real.py       # CVTE D3 carm SDK 适配（限位、限速、故障锁存）
+│   │       ├── cvte_real.py       # CVTE D3 carm SDK 适配（限位、限速、故障锁存）
+│   │       ├── sharpa_real.py     # Sharpa Wave 真机手 SDK 适配
+│   │       └── revo3_real.py      # 强脑 Revo3 真机手 SDK 适配（Servo 流控、健康预检）
 │   └── robots/
 │       ├── dexforce.py            # DexForce 关节映射、home pose、配置路径
 │       ├── cvte_carm_d3.py        # CVTE D3 关节名、home pose、控制器 IP
 │       ├── cvte_carm_d3_sharpa.py # CVTE D3 + Sharpa Wave：关节名、home pose、重定向映射
+│       ├── cvte_carm_d3_revo3.py  # CVTE D3 + 强脑 Revo3：关节名、home pose、重定向映射
 │       └── realman_rm75b_single.py # 单臂 RM75-B 关节名、home pose、碰撞胶囊链
 ├── assets/                      # 机器人/物体模型资产
 │   ├── arm_body/dexforce/          # DexForce 本体 mesh、贴图、URDF
 │   ├── arm_body/cvte_carm_d3/      # CVTE D3 厂商 URDF + STL
 │   ├── arm_body/cvte_carm_d3_sharpa/ # D3 + Sharpa 组合 URDF、手/转接板 mesh
+│   ├── arm_body/cvte_carm_d3_revo3/  # D3 + Revo3 组合 URDF
 │   ├── dex_hand/linker_l20/        # linker_l20 手部 URDF/MJCF、visual/collision mesh
+│   ├── dex_hand/revo3_hand/        # 强脑 Revo3 手部 URDF/MJCF、visual mesh
 │   └── objects/                    # 示例物体 mesh 和预览图
 ├── example/                     # 遥操作入口和示例配置
 │   ├── teleop_sim.py

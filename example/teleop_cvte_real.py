@@ -5,7 +5,9 @@ Default: VR wrist deltas -> MuJoCo IK -> SDK ``track_*_joint``.
 Use --control-space pose for SDK ``track_*_pose`` (controller-side IK) instead.
 With the default --hand gripper the parallel gripper follows pinch distance or
 the Pico controller trigger; --hand sharpa drives Sharpa Wave hands through the
-official Python SDK from the AnyDex ``sharpa_hand`` retargeting.
+official Python SDK from the AnyDex ``sharpa_hand`` retargeting, and --hand revo3
+drives BrainCo Revo3 hands through the official ``bc-revo3-sdk`` from the AnyDex
+``revo3_hand`` retargeting.
 
 Every session first ramps smoothly in joint space to the "forearms forward"
 startup pose, then teleoperates from there. Only joint commands
@@ -30,6 +32,7 @@ import argparse
 import logging
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -39,13 +42,19 @@ sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "third_party" / 
 import numpy as np
 
 from utils.adapters.output.cvte_real import SIDES, CVTEError, CVTERealOutput, sim_gripper_to_opening
+from utils.adapters.output.revo3_real import Revo3Error, Revo3RealOutput
 from utils.adapters.output.sharpa_real import SharpaWaveRealOutput
 from utils.core.arm_controller import TeleopArmController
 from utils.core.quaternion import matrix_to_quaternion, transform_vr_to_robot_pose
 from utils.robots.cvte_carm_d3 import CVTECArmD3Spec
+from utils.robots.cvte_carm_d3_revo3 import CVTECArmD3Revo3Spec
 from utils.robots.cvte_carm_d3_sharpa import CVTECArmD3SharpaSpec
 
-_SPECS = {"gripper": CVTECArmD3Spec(), "sharpa": CVTECArmD3SharpaSpec()}
+_SPECS = {
+    "gripper": CVTECArmD3Spec(),
+    "sharpa": CVTECArmD3SharpaSpec(),
+    "revo3": CVTECArmD3Revo3Spec(),
+}
 _SPEC = _SPECS["gripper"]
 LOG = logging.getLogger(__name__)
 
@@ -101,7 +110,8 @@ def _sync_measured(model, data, arms, output) -> None:
     import mujoco
 
     for side, controller in arms.items():
-        controller.sync_from_joint_positions(output.read_arm_positions(side))
+        if side in output.sides:
+            controller.sync_from_joint_positions(output.read_arm_positions(side))
     mujoco.mj_forward(model, data)
 
 
@@ -289,6 +299,9 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
     input_stream = None
     viewer = None
     hand_outputs = {}
+    revo3_output = None
+    hand_send_stop = None
+    hand_send_thread = None
     prev_sigterm = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     try:
         print(f"Connecting to the D3 controller at {args.ip} ...", flush=True)
@@ -350,6 +363,18 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
                 for side in sides
             }
             print(f"Sharpa Wave hands connected: {', '.join(sides)}", flush=True)
+        elif args.hand == "revo3" and not args.read_only:
+            revo3_output = Revo3RealOutput(
+                sides=sides,
+                port=args.revo3_port,
+                slave_ids={
+                    "left": args.revo3_left_id,
+                    "right": args.revo3_right_id,
+                },
+                command_timeout_ms=args.revo3_command_timeout_ms,
+                rate_hz=args.revo3_rate_hz,
+            )
+            print(f"Revo3 hands connected: {', '.join(sides)}", flush=True)
 
         if args.viewer:
             from utils.core.process_viewer import ProcessViewer
@@ -372,12 +397,49 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
         if not pose_mode:
             ee_start = {side: data.xpos[arms[side].ee_body_id].copy() for side in sides}
             fk_data = mujoco.MjData(model)
+        # Push hand targets from a dedicated 100 Hz thread (like AnyDex
+        # teleop_real's 100 Hz control loop) so hand updates do not depend on
+        # the arm loop cadence, which also runs IK and feedback I/O.
+        hand_send_stop = threading.Event()
+        hand_send_thread = None
+        hand_send_count = [0]
+        if not args.read_only and (revo3_output is not None or hand_outputs):
+            def _hand_send_loop():
+                send_period = 1.0 / 100.0
+                next_tick = time.monotonic()
+                while not hand_send_stop.is_set():
+                    for side in sides:
+                        controller = arms[side]
+                        hand = controller.mapped_hand_qpos()
+                        if hand is None:
+                            continue
+                        if revo3_output is not None:
+                            revo3_output.send_hand_qpos(side, hand, controller.hand_joint_names)
+                        elif side in hand_outputs:
+                            hand_outputs[side].send_hand_qpos(hand, controller.hand_joint_names)
+                        hand_send_count[0] += 1
+                    next_tick += send_period
+                    delay = next_tick - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
+                    else:
+                        next_tick = time.monotonic()
+
+            hand_send_thread = threading.Thread(
+                target=_hand_send_loop, name="hand-send", daemon=True
+            )
+            hand_send_thread.start()
+
         last_wrist = {}
         anchored = set()  # Joint mode: sides whose baseline sits on the measured pose.
         period = 1.0 / args.publish_hz
         start = time.monotonic()
         last_valid_packet = 0.0
         last_log = start
+        fps_start_time = start
+        control_frame_count = 0
+        last_input_count = 0
+        last_send_count = 0
         while True:
             loop_start = time.monotonic()
             if args.duration and loop_start - start >= args.duration:
@@ -409,8 +471,6 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
             for side in sides:
                 controller = arms[side]
                 hand = controller.mapped_hand_qpos()
-                if hand is not None and side in hand_outputs:
-                    hand_outputs[side].send_hand_qpos(hand, controller.hand_joint_names)
                 if pose_mode:
                     target_pose = _pose_target(
                         controller, output, side, last_wrist, poll.wrist_received_at.get(side), loop_start
@@ -449,6 +509,21 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
             mujoco.mj_forward(model, data)
 
             if loop_start - last_log > 1.0:
+                elapsed = loop_start - fps_start_time
+                if elapsed > 0:
+                    input_count = getattr(input_stream, "hand_update_count", 0)
+                    control_fps = control_frame_count / elapsed
+                    input_fps = (input_count - last_input_count) / elapsed
+                    send_fps = (hand_send_count[0] - last_send_count) / elapsed
+                    print(
+                        f"Control FPS: {control_fps:.1f}  |  Input FPS: {input_fps:.1f}"
+                        f"  |  Hand Send FPS: {send_fps:.1f}",
+                        flush=True,
+                    )
+                    control_frame_count = 0
+                    last_input_count = input_count
+                    last_send_count = hand_send_count[0]
+                    fps_start_time = loop_start
                 stale = not last_wrist if pose_mode else loop_start - last_valid_packet > PACKET_TIMEOUT_S
                 print(f"cmd#{output.commands_sent} vr_stale={stale}", flush=True)
                 for side in sides:
@@ -465,26 +540,35 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
             if viewer is not None:
                 viewer.publish(_viewer_qpos(model, data, output, sides, not args.read_only))
 
+            control_frame_count += 1
             remaining = period - (time.monotonic() - loop_start)
             if remaining > 0:
                 time.sleep(remaining)
     except KeyboardInterrupt:
         print("\nStopped by operator.", flush=True)
     finally:
+        if hand_send_stop is not None:
+            hand_send_stop.set()
+        if hand_send_thread is not None and hand_send_thread.is_alive():
+            hand_send_thread.join(timeout=2.0)
         try:
             for hand_output in hand_outputs.values():
                 hand_output.close()
         finally:
             try:
-                output.close()  # Stops the tracking task; servos stay enabled (no brakes).
+                if revo3_output is not None:
+                    revo3_output.close()
             finally:
                 try:
-                    if input_stream is not None:
-                        input_stream.close()
+                    output.close()  # Stops the tracking task; servos stay enabled (no brakes).
                 finally:
-                    if viewer is not None:
-                        viewer.close()
-                    signal.signal(signal.SIGTERM, prev_sigterm)
+                    try:
+                        if input_stream is not None:
+                            input_stream.close()
+                    finally:
+                        if viewer is not None:
+                            viewer.close()
+                        signal.signal(signal.SIGTERM, prev_sigterm)
     print(f"Session ended; commands sent={output.commands_sent}.")
     return 0
 
@@ -504,12 +588,23 @@ def _parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--home-duration", type=float, default=3.0,
                         help="Seconds for the startup ramp to the home pose")
     parser.add_argument("--no-gripper", action="store_true", help="Never command the grippers")
-    parser.add_argument("--hand", choices=("gripper", "sharpa"), default="gripper",
-                        help="End effector: parallel gripper (default) or Sharpa Wave hands")
+    parser.add_argument("--hand", choices=("gripper", "sharpa", "revo3"), default="gripper",
+                        help="End effector: parallel gripper (default), Sharpa Wave hands, "
+                             "or BrainCo Revo3 hands")
     parser.add_argument("--sharpa-speed-coeff", type=float, default=0.5,
                         help="Sharpa Wave speed coefficient (0..1]")
     parser.add_argument("--sharpa-current-coeff", type=float, default=0.6,
                         help="Sharpa Wave current coefficient (0..1]")
+    parser.add_argument("--revo3-port", default=None,
+                        help="Revo3 serial/CANFD device port (default: auto-detect)")
+    parser.add_argument("--revo3-left-id", type=lambda value: int(value, 0), default=None,
+                        help="Left Revo3 slave ID (default: match reported hand side, else 126)")
+    parser.add_argument("--revo3-right-id", type=lambda value: int(value, 0), default=None,
+                        help="Right Revo3 slave ID (default: match reported hand side, else 127)")
+    parser.add_argument("--revo3-command-timeout-ms", type=int, default=200,
+                        help="Revo3 Servo command timeout in ms (default: 200)")
+    parser.add_argument("--revo3-rate-hz", type=float, default=50.0,
+                        help="Revo3 position streaming rate in Hz (default: 50)")
     parser.add_argument("--viewer", action="store_true",
                         help="Measured joints, except local IK targets in --read-only --control-space joint")
     parser.add_argument("--duration", type=float, default=0.0,
@@ -560,6 +655,16 @@ def _parse_args(argv=None) -> argparse.Namespace:
     for name in ("rot_gain",):
         if not 0 < getattr(args, name) <= 1:
             parser.error(f"--{name.replace('_', '-')} must be in (0, 1]")
+    if args.revo3_command_timeout_ms <= 0:
+        parser.error("--revo3-command-timeout-ms must be positive")
+    if not np.isfinite(args.revo3_rate_hz) or args.revo3_rate_hz <= 0:
+        parser.error("--revo3-rate-hz must be finite and positive")
+    if args.revo3_command_timeout_ms < int(np.ceil(1000.0 / args.revo3_rate_hz)):
+        parser.error("--revo3-command-timeout-ms must be at least one Revo3 streaming period")
+    for name in ("revo3_left_id", "revo3_right_id"):
+        value = getattr(args, name)
+        if value is not None and not 0 <= value <= 247:
+            parser.error(f"--{name.replace('_', '-')} must be in 0..247")
     return args
 
 
