@@ -434,6 +434,7 @@ class Pico4:
         self._left_controller: Optional[dict] = None
         self._right_controller: Optional[dict] = None
         self._last_update: float = 0.0
+        self._stop_gesture_start: Optional[float] = None
 
         if self._mode == 'relay':
             self._relay_host = relay_host
@@ -494,6 +495,49 @@ class Pico4:
         with self._lock:
             hand = self._right_hand if side == "right" else self._left_hand
             return hand.copy() if hand is not None else None
+
+    # -- both-hand weak-sign stop gesture ----------------------------------
+
+    _WEAK_HOLD_S = 2.0
+    _WEAK_EXTEND_RATIO = 1.35   # pinky tip beyond the pinky knuckle
+    _WEAK_CURLED_RATIO = 1.15   # index/middle/ring tips stay near their knuckles
+
+    @classmethod
+    def _is_weak_hand(cls, hand: np.ndarray) -> bool:
+        """True for a 'weak'/shaka hand: pinky out, index/middle/ring curled."""
+        wrist = hand[0]
+        pinky_scale = float(np.linalg.norm(hand[17] - wrist))
+        if pinky_scale < 1e-6:
+            return False
+        if float(np.linalg.norm(hand[20] - wrist)) < cls._WEAK_EXTEND_RATIO * pinky_scale:
+            return False
+        for mcp, tip in ((5, 8), (9, 12), (13, 16)):
+            mcp_dist = float(np.linalg.norm(hand[mcp] - wrist))
+            if mcp_dist < 1e-6:
+                return False
+            if float(np.linalg.norm(hand[tip] - wrist)) > cls._WEAK_CURLED_RATIO * mcp_dist:
+                return False
+        return True
+
+    def check_stop_gesture(self) -> bool:
+        """Return True if both hands hold the weak sign for the stop hold time."""
+        with self._lock:
+            left = self._left_hand.copy() if self._left_hand is not None else None
+            right = self._right_hand.copy() if self._right_hand is not None else None
+        if left is None or right is None or not (
+            self._is_weak_hand(left) and self._is_weak_hand(right)
+        ):
+            self._stop_gesture_start = None
+            return False
+        now = time.monotonic()
+        if self._stop_gesture_start is None:
+            self._stop_gesture_start = now
+            print("Both-hand weak sign detected — hold to stop...")
+            return False
+        if now - self._stop_gesture_start >= self._WEAK_HOLD_S:
+            print("Weak-sign stop triggered!")
+            return True
+        return False
 
     def get_wrist_pose(
         self,

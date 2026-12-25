@@ -96,6 +96,9 @@ class TeleopInputStream:
                 return self._poll_pico4_controllers(
                     left_arm, right_arm, result, allow_stop_gesture
                 )
+            if allow_stop_gesture and self.pico4_input.check_stop_gesture():
+                result.stop_requested = True
+                return result
             self._ensure_pico4_hand_thread(left_arm, right_arm)
             for arm, side in ((left_arm, "left"), (right_arm, "right")):
                 if arm is None:
