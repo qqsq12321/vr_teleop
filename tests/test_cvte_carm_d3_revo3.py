@@ -117,7 +117,7 @@ def test_home_keyframe_is_within_limits(model: mujoco.MjModel, spec) -> None:
                 data.qpos[model.jnt_qposadr[_object_id(model, mujoco.mjtObj.mjOBJ_JOINT, n)]]
                 for n in spec.arm_joint_names(side)
             ],
-            ARM_HOME_QPOS,
+            ARM_HOME_QPOS[side],
             atol=1e-12,
         )
         for joint_name in spec.hand_joint_names(side):

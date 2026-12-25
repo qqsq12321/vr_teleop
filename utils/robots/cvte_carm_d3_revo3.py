@@ -20,8 +20,29 @@ ANYDEX_CONFIG_DIR = (
 
 # Same startup pose as the gripper and Sharpa pairs: elbows bent 90 deg, so the
 # forearms and palms point forward (+X). With the 180 deg mount clock that puts
-# the palms down and the thumbs inboard on both sides.
-ARM_HOME_QPOS = (0.0, 0.0, 0.0, -1.5707963267948966, 0.0, 0.0, 0.0)
+# the palms down and the thumbs inboard on both sides. Joints 2/3/5/7 add a
+# nullspace shoulder swivel that moves the elbows ~5 cm outboard while keeping
+# the hands exactly where the straight home pose put them.
+ARM_HOME_QPOS = {
+    "left": (
+        -0.0130645715,
+        0.1478349685,
+        -0.1780707079,
+        -1.5665857677,
+        0.1478297407,
+        -0.0173959734,
+        0.1755028007,
+    ),
+    "right": (
+        -0.0130645715,
+        -0.1478349685,
+        0.1780707079,
+        -1.5665857677,
+        -0.1478297407,
+        -0.0173959734,
+        -0.1755028007,
+    ),
+}
 # Flange-frame vector from the arm flange to the Revo3 hand base: the D3 tool
 # plate seating offset (3.19 mm) from the Sharpa reference assembly, along the
 # flange +Z. No Revo3-specific adapter was supplied, so the hand base sits
@@ -112,8 +133,7 @@ class CVTECArmD3Revo3Spec:
         return np.asarray(HAND_MOUNT_OFFSET, dtype=np.float64)
 
     def arm_home_qpos(self, side: str) -> np.ndarray:
-        del side
-        return np.asarray(ARM_HOME_QPOS, dtype=np.float64)
+        return np.asarray(ARM_HOME_QPOS[side], dtype=np.float64)
 
     def hand_config_path(
         self, input_source: str, side: str = "right", optimizer: str = "vector"
