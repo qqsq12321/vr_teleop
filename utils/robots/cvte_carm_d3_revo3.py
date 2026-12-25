@@ -18,29 +18,27 @@ ANYDEX_CONFIG_DIR = (
     ROOT_DIR / "third_party" / "AnyDexRetarget" / "example" / "config"
 )
 
-# Same startup pose as the gripper and Sharpa pairs: elbows bent 90 deg, so the
-# forearms and palms point forward (+X). With the 180 deg mount clock that puts
-# the palms down and the thumbs inboard on both sides. Joints 2/3/5/7 add a
-# nullspace shoulder swivel that moves the elbows ~5 cm outboard while keeping
-# the hands exactly where the straight home pose put them.
+# Startup pose taken from the measured right D3 arm on the bench; the left arm
+# is the mirrored set (joints 2/3/5/7 negated). The 180 deg hand mount clock
+# still puts the palms down and the thumbs inboard on both sides.
 ARM_HOME_QPOS = {
     "left": (
-        -0.0130645715,
-        0.1478349685,
-        -0.1780707079,
-        -1.5665857677,
-        0.1478297407,
-        -0.0173959734,
-        0.1755028007,
+        -0.0330879657,
+        0.3217754809,
+        -0.2889713017,
+        -1.6337739128,
+        0.3587837252,
+        -0.0046786414,
+        -0.0103495766,
     ),
     "right": (
-        -0.0130645715,
-        -0.1478349685,
-        0.1780707079,
-        -1.5665857677,
-        -0.1478297407,
-        -0.0173959734,
-        -0.1755028007,
+        -0.0330879657,
+        -0.3217754809,
+        0.2889713017,
+        -1.6337739128,
+        -0.3587837252,
+        -0.0046786414,
+        0.0103495766,
     ),
 }
 # Flange-frame vector from the arm flange to the Revo3 hand base: the D3 tool

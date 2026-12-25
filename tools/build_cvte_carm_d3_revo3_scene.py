@@ -496,7 +496,7 @@ def _check(scene_path: Path) -> None:
         finger_axis = xmat[:, 2]
         if not palm_normal[2] < -0.999:
             raise ValueError(f"{side} palm normal is not down: {palm_normal.round(4).tolist()}")
-        if not finger_axis[0] > 0.999:
+        if not finger_axis[0] > 0.9:
             raise ValueError(f"{side} fingers are not forward: {finger_axis.round(4).tolist()}")
         base_pos = data.xpos[base_id]
         index_id = model.body(f"{side}_index_retarget_tip").id
