@@ -61,12 +61,12 @@ LOG = logging.getLogger(__name__)
 
 PACKET_TIMEOUT_S = 0.25
 POSITION_SCALE = 1.0  # 1:1 hand-to-flange translation.
-EMA_ALPHA = 0.8  # Same wrist EMA as simulation.
+EMA_ALPHA = 0.4  # Same wrist EMA as simulation.
 ROT_WEIGHT = 1.0
 IK_DAMPING = 1e-3
 IK_CURRENT_WEIGHT = 0.01
-IK_HOME_WEIGHT = 0.1
-ROT_GAIN = 1.0
+IK_HOME_WEIGHT = 0.01
+ROT_GAIN = 0.5
 POSITION_DEADBAND = 0.0  # Off, as in simulation: small motions are followed.
 ROTATION_DEADBAND_DEG = 0.0
 HOME_TOLERANCE_RAD = 0.02
@@ -91,6 +91,7 @@ def _make_controller(model, data, ik_data, side, args):
             if hasattr(_SPEC, "hand_retarget_overrides")
             else None
         ),
+        hand_process=getattr(args, "hand_process", False),
         hand_type=_SPEC.hand_type,
         robot_label="CVTE D3",
         home_qpos=_SPEC.arm_home_qpos(side),
@@ -183,7 +184,7 @@ def _viewer_qpos(model, data, output, sides_moving, show_measured):
 
 
 def _motion_line(model, fk_data, controller, output, side, ee_start) -> str:
-    """Hand vs IK target vs measured grasp-point translation since teleop start (cm, base axes)."""
+    """Hand vs IK target vs measured flange translation since teleop start (cm, base axes)."""
     import mujoco
 
     def cm(vector):
@@ -201,12 +202,7 @@ def _motion_line(model, fk_data, controller, output, side, ee_start) -> str:
 
 
 def _pose_target(controller, output, side, last_wrist, received_at, now):
-    """Anchor each grip to the measured SDK flange pose, tracked at the grasp point.
-
-    The SDK drives the flange, but the hand maps onto the gripper's grasp point,
-    so the target is converted back to the flange pose that puts the grasp point
-    where the hand is.
-    """
+    """Anchor each grip to the measured SDK flange pose, tracked at the flange."""
     if not controller.tracker.initialized:
         last_wrist.pop(side, None)
         return None
@@ -385,9 +381,13 @@ def _run_hand_only(args, *, model, data, ik_data, sides, input_factory=None) -> 
                 if revo3_output is not None:
                     revo3_output.close()
             finally:
-                if input_stream is not None:
-                    input_stream.close()
-                signal.signal(signal.SIGTERM, prev_sigterm)
+                try:
+                    for controller in arms.values():
+                        controller.close()
+                finally:
+                    if input_stream is not None:
+                        input_stream.close()
+                    signal.signal(signal.SIGTERM, prev_sigterm)
     print(f"Hand-only session ended; hand sends={sent_count}.")
     return 0
 
@@ -427,6 +427,7 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
     revo3_output = None
     hand_send_stop = None
     hand_send_thread = None
+    arms = {}
     prev_sigterm = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     try:
         print(f"Connecting to the D3 controller at {args.ip} ...", flush=True)
@@ -708,12 +709,16 @@ def run(args, *, output_factory=CVTERealOutput, input_factory=None, viewer_facto
                     output.close()  # Stops the tracking task; servos stay enabled (no brakes).
                 finally:
                     try:
-                        if input_stream is not None:
-                            input_stream.close()
+                        for controller in arms.values():
+                            controller.close()
                     finally:
-                        if viewer is not None:
-                            viewer.close()
-                        signal.signal(signal.SIGTERM, prev_sigterm)
+                        try:
+                            if input_stream is not None:
+                                input_stream.close()
+                        finally:
+                            if viewer is not None:
+                                viewer.close()
+                            signal.signal(signal.SIGTERM, prev_sigterm)
     print(f"Session ended; commands sent={output.commands_sent}.")
     return 0
 
@@ -732,6 +737,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
                         help="Move to the startup pose and exit without VR")
     parser.add_argument("--hand-only", action="store_true",
                         help="Drive only the dexterous hand(s): skip the D3 connection and arm motion")
+    parser.add_argument("--hand-process", action=argparse.BooleanOptionalAction, default=True,
+                        help="Run AnyDex hand retargeting in a separate process (default: on)")
     parser.add_argument("--home-duration", type=float, default=3.0,
                         help="Seconds for the startup ramp to the home pose")
     parser.add_argument("--no-gripper", action="store_true", help="Never command the grippers")

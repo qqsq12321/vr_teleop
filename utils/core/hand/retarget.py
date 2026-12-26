@@ -45,38 +45,51 @@ def default_inspire_hand_config_path(input_source: str = "quest3", side: str = "
     return _anydex_hand_config_path(input_source, "inspire_hand", side=side)
 
 
+def _build_anydex_retargeter(config_path: str | Path, side: str, overrides: dict | None = None):
+    from anydexretarget import Retargeter
+
+    config_path = Path(config_path)
+    if overrides:
+        import yaml
+
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        config.setdefault("retarget", {}).update(overrides)
+        return Retargeter(config, side)
+    return Retargeter.from_yaml(str(config_path), side)
+
+
 class HandRetargeter:
-    """Wraps AnyDexRetarget: VR landmarks -> linker_l20 joint angles."""
+    """Wraps AnyDexRetarget: VR landmarks -> dexterous hand joint angles."""
 
     def __init__(
         self,
         config_path: str | Path | None = None,
         side: str = "right",
         overrides: dict | None = None,
+        *,
+        use_process: bool = False,
     ):
-        from anydexretarget import Retargeter
-
         if config_path is None:
             config_path = default_linker_l20_config_path("quest3", side=side)
         config_path = Path(config_path)
+        self._process_retargeter = None
+        self._retargeter = None
         if not config_path.exists():
             print(f"Warning: hand config not found at {config_path}")
             print("Hand retargeting will be disabled. Use --hand-config to specify.")
-            self._retargeter = None
             return
-        if overrides:
-            import yaml
+        if use_process:
+            from utils.core.hand.process_retarget import ProcessHandRetargeter
 
-            config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
-            config.setdefault("retarget", {}).update(overrides)
-            self._retargeter = Retargeter(config, side)
-        else:
-            self._retargeter = Retargeter.from_yaml(str(config_path), side)
+            self._process_retargeter = ProcessHandRetargeter(config_path, side, overrides)
+            print(f"Retargeter loaded from {config_path} (process)")
+            return
+        self._retargeter = _build_anydex_retargeter(config_path, side, overrides)
         print(f"Retargeter loaded from {config_path}")
 
     @property
     def available(self) -> bool:
-        return self._retargeter is not None
+        return self._retargeter is not None or self._process_retargeter is not None
 
     @property
     def joint_names(self) -> tuple[str, ...]:
@@ -87,15 +100,22 @@ class HandRetargeter:
 
     def retarget(self, raw_landmarks: list[float]) -> np.ndarray | None:
         """63 floats (Unity LH) -> joint angles, or None if invalid."""
-        if self._retargeter is None:
+        if not self.available:
             return None
         mediapipe_pts = landmarks_to_mediapipe(raw_landmarks)
         return self.retarget_mediapipe(mediapipe_pts)
 
     def retarget_mediapipe(self, mediapipe_pts: np.ndarray) -> np.ndarray | None:
         """(21, 3) MediaPipe landmarks -> joint angles, or None if invalid."""
+        if self._process_retargeter is not None:
+            return self._process_retargeter.retarget_mediapipe(mediapipe_pts)
         if self._retargeter is None:
             return None
         if np.allclose(mediapipe_pts, 0):
             return None
         return self._retargeter.retarget(mediapipe_pts)
+
+    def close(self) -> None:
+        if self._process_retargeter is not None:
+            self._process_retargeter.close()
+            self._process_retargeter = None

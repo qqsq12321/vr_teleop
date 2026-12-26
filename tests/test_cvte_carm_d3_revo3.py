@@ -223,7 +223,7 @@ def test_hand_config_resolves_for_every_input_source(spec) -> None:
 
 
 def test_revo3_overrides_mirror_the_left_rotation_and_match_arm_filter(spec) -> None:
-    assert spec.hand_lp_alpha == pytest.approx(0.4)
+    assert spec.hand_lp_alpha == pytest.approx(0.2)
     for source, right_x in (("pico4", -10.0), ("avp", -7.0), ("quest3", -7.0)):
         right = spec.hand_retarget_overrides(source, "right")
         left = spec.hand_retarget_overrides(source, "left")

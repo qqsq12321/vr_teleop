@@ -51,6 +51,7 @@ class TeleopArmController:
         *,
         hand_config: str | None = None,
         hand_retarget_overrides: dict | None = None,
+        hand_process: bool = False,
         hand_type: str = "",
         home_qpos: np.ndarray | None = None,
         robot_label: str = "robot",
@@ -140,7 +141,12 @@ class TeleopArmController:
         self.hand_actuator_ids = [self._actuator_id_for_joint(name) for name in self.hand_joint_names]
 
         self.hand_retargeter = (
-            HandRetargeter(hand_config, side, overrides=hand_retarget_overrides)
+            HandRetargeter(
+                hand_config,
+                side,
+                overrides=hand_retarget_overrides,
+                use_process=hand_process,
+            )
             if hand_config
             else None
         )
@@ -294,6 +300,10 @@ class TeleopArmController:
         self.latest_hand_qpos = np.array([hi + (lo - hi) * t], dtype=np.float64)
         return True
 
+    def close(self) -> None:
+        if self.hand_retargeter is not None:
+            self.hand_retargeter.close()
+
     def mapped_hand_qpos(self) -> np.ndarray | None:
         if self.latest_hand_qpos is None:
             return None
@@ -337,7 +347,7 @@ class TeleopArmController:
             current_q_weight=self.args.ik_current_weight,
             dof_indices=self.arm_dof_indices,
             home_qpos=self.arm_home_qpos,
-            home_weight=getattr(self.args, "ik_home_weight", 0.1),
+            home_weight=getattr(self.args, "ik_home_weight", 0.01),
             collision=self.collision,
             joint_limit_margin=self.joint_limit_margin,
         )

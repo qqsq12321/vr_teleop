@@ -606,6 +606,27 @@ def test_parse_args_hand_only_validation():
             runner._parse_args(["--hand-only", *extra])
 
 
+def test_runner_passes_hand_process_to_controllers(monkeypatch):
+    captured = []
+
+    class FakeController:
+        def __init__(self, *args, **kwargs):
+            captured.append(kwargs)
+
+    monkeypatch.setattr(runner, "TeleopArmController", FakeController)
+    args = runner._parse_args(["--hand", "revo3", "--input-source", "pico4"])
+    try:
+        runner._SPEC = runner._SPECS[args.hand]
+        model = object()
+        for side in ("left", "right"):
+            runner._make_controller(model, object(), object(), side, args)
+    finally:
+        runner._SPEC = runner._SPECS["gripper"]
+    assert len(captured) == 2
+    assert all(kwargs["hand_process"] is True for kwargs in captured)
+    assert runner._parse_args(["--hand", "revo3", "--no-hand-process"]).hand_process is False
+
+
 def test_runner_read_only_revo3_never_connects_hands(monkeypatch):
     connected = []
 

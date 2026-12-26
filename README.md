@@ -225,8 +225,8 @@ python example/viz/visualize.py cvte                                     # 只�
 - 初始姿态：大臂下垂、肘部 90°、小臂和夹爪朝前（`utils/robots/cvte_carm_d3.py` 的 `ARM_HOME_QPOS`）。
 - 夹爪由拇指-食指捏合距离控制：`0.02m` 全闭，`0.10m` 全开（`TeleopArmController.update_hand_from_pinch`，
   只对单自由度夹爪生效，灵巧手机器人不受影响）。
-- **IK 末端是抓取中心，不是法兰**：VR 腕姿映射到两指内侧平面中点（法兰前方 127.3 mm，场景里零质量的
-  `gripper_tcp-*` 帧体，见 `GRIPPER_TCP_OFFSET`）。转腕时夹爪绕抓取处转，而不是绕法兰甩出去。
+- **IK 末端是法兰中心**：VR 腕姿映射到 D3 工具法兰（`link8-*`），与控制器上报/接受的法兰位姿一致。
+  两指内侧中点仍保留为场景里的零质量 `gripper_tcp-*` 参考帧（`GRIPPER_TCP_OFFSET`），但不作为 IK 目标。
 - 场景 `example/scene_config/scene_cvte_carm_d3.xml` 由 `tools/build_cvte_carm_d3_scene.py` 从
   `assets/arm_body/cvte_carm_d3/source/urdf/carm_d3.urdf` 生成；URDF 的 `<mimic>` 夹爪联动由场景里的
   `<equality>` 补上（MuJoCo 导入 URDF 时不会转换 mimic）。细节见 `assets/arm_body/cvte_carm_d3/README.md`。
@@ -245,8 +245,7 @@ python example/teleop_sim.py --robot cvte --hand sharpa --input-source pico4
 - 22 个手部关节由 AnyDex `sharpa_hand` 重定向驱动（`{avp,pico4,quest3}_sharpa_hand.yaml`），
   输出顺序经 `CVTECArmD3SharpaSpec.hand_qpos_mapping` 对齐到场景关节顺序。捏合距离只对单自由度
   夹爪生效，不会驱动这只手。
-- **IK 末端是手腕**（`{side}_hand_wrist`，法兰前方 17.7 mm），不是法兰：转腕时手掌绕腕关节转，
-  不会绕远在后面的法兰甩动。
+- **IK 末端是法兰中心**（`{side}_arm_flange_link`）；`{side}_hand_wrist` 只作为腕部安装链的参考帧。
 - 场景 `example/scene_config/scene_cvte_carm_d3_sharpa.xml` 由
   `tools/build_cvte_carm_d3_sharpa_scene.py` 生成；`--check` 验证腕部链偏移、转接板 180° 时钟、
   参考装配的前向运动学（0.000 mm）、十度食指屈曲的指尖位移和工具侧质量。
@@ -254,7 +253,7 @@ python example/teleop_sim.py --robot cvte --hand sharpa --input-source pico4
   （与参考逐点一致），只新增手、转接板、法兰及螺钉/销的可见件（约 13 MB）。
 - 真机：`python example/teleop_cvte_real.py --hand sharpa --input-source pico4`。手由官方 SDK
   （`/opt/sharpa-wave-sdk`）驱动，`--sharpa-speed-coeff`（默认 0.5）、`--sharpa-current-coeff`（默认 0.6）；
-  运行前关闭 Sharpa Pilot。pose 模式下控制器追的是法兰，手腕目标按 17.69 mm 偏移换算回法兰。
+  运行前关闭 Sharpa Pilot。IK 末端就是法兰，pose 模式直接下发法兰目标。
 
 #### 强脑 Revo3 灵巧手
 
@@ -273,7 +272,7 @@ python example/viz/visualize.py cvte_revo3
   Pinocchio/AnyDex 的关节顺序按手指字母序（index、little、middle、ring、thumb），
   输出顺序经 `CVTECArmD3Revo3Spec.hand_qpos_mapping` 对齐到场景关节顺序。
   `segment_scaling` 暂沿用 Sharpa 的初始配置，尚无 Revo3 实测标定数据。
-- **IK 末端是手 base**（`{side}_hand_base_link`，法兰前方 3.19 mm），不是法兰。
+- **IK 末端是法兰中心**（`{side}_arm_flange_link`）；`{side}_hand_base_link` 只作为手部安装参考帧。
 - 场景 `example/scene_config/scene_cvte_carm_d3_revo3.xml` 由
   `tools/build_cvte_carm_d3_revo3_scene.py` 生成，同时把 D3 臂与 Revo3 URDF 合并成
   `assets/arm_body/cvte_carm_d3_revo3/source/urdf/D3_Revo3.urdf`；`--check` 验证安装偏移/180° 时钟、
@@ -312,6 +311,8 @@ python example/teleop_cvte_real.py --hand-only --hand revo3 --arm right --input-
   `MCP/PIP/DIP` → `J16/J17/J18`。
 - 每个选中的手通过 `ServoSession.send_position` 以 `--revo3-rate-hz`（默认 50 Hz）持续下发最新目标，
   超时 `--revo3-command-timeout-ms`（默认 200 ms，必须不小于一个下发周期）。目标不做限位裁剪或余量处理。
+- 手部 AnyDex/NLopt 重定向默认在独立进程中运行（`--hand-process`，默认开启），通过共享内存回传
+  21 个关节角，避免 NLopt 占用 GIL 拖慢机械臂 IK；可用 `--no-hand-process` 切回同进程线程模式。
 - 连接后直接读取当前关节位置作为初始目标并开始下发；不做健康预检、周期健康检查、手侧/布局校验或故障锁存。
 - 退出时关闭 Servo 会话、手和 Manager；双臂只停止跟踪任务、保持伺服使能（D3 无抱闸），
   灵巧手目标保持/停止行为由固件决定，退出后请确认实际状态。
@@ -349,9 +350,9 @@ python example/teleop_cvte_real.py --input-source pico4                  # Pico 
 - 启动运动时只对 `--arm` 选中的手臂调用 `set_ready()`（清错、伺服使能、位置模式），未选中的手臂不会使能。
 - 关节角原样下发，无偏移/符号转换：厂商 `joints_bind.json` 一一对应，且已在实物上用 `--report`
   验证模型 FK 与控制器法兰位姿相差约 1.5–1.8 mm。
-- **两种控制空间都以抓取中心为准**：`--control-space joint`（默认）由本地 IK 直接把 `gripper_tcp-*`
-  解到手上，发 `track_*_joint`；`--control-space pose`（控制器自己做 IK）先用 `get_*_cart_pose`
-  把 VR 基准锚在抓取中心，再把目标换算回 SDK 要的法兰位姿下发。两种模式下转腕都是绕抓取处转。
+- **两种控制空间都以法兰中心为准**：`--control-space joint`（默认）由本地 IK 直接把 `link8-*` /
+  `*_arm_flange_link` 解到手上，发 `track_*_joint`；`--control-space pose`（控制器自己做 IK）先用
+  `get_*_cart_pose` 把 VR 基准锚在实测法兰位姿，再直接下发目标法兰位姿。两种模式下转腕都是绕法兰转。
 - 回 home 不用 SDK 的定时 `move_*_joint`：该控制器（固件 1.0.260819）拒绝其 `TASK_PVT` 任务，
   因此 home 和遥操共用同一条 `track_*_joint` 流式通道。
 - 夹爪：仅当控制器报告末端为 `gripper`（`get_*_eeff_type`）时启用捏合控制，开口度映射到控制器的

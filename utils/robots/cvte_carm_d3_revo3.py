@@ -109,7 +109,7 @@ class CVTECArmD3Revo3Spec:
     )
     # Output EMA alpha shared with AnyDex teleop_real; mirror the single
     # right-hand mediapipe_rotation from the shared YAML for the left hand.
-    hand_lp_alpha: float = 0.4
+    hand_lp_alpha: float = 0.2
 
     def arm_joint_names(self, side: str) -> tuple[str, ...]:
         return tuple(f"{side}_arm_joint{i}" for i in range(1, self.arm_joint_count + 1))
@@ -118,9 +118,9 @@ class CVTECArmD3Revo3Spec:
         return tuple(f"{side}_{suffix}_joint" for suffix in self.hand_joint_suffixes)
 
     def ee_body_name(self, side: str) -> str:
-        # The Revo3 base frame at the wrist mount: a VR wrist twist rotates the
-        # palm about the hand base instead of the far-away flange.
-        return f"{side}_hand_base_link"
+        # IK tracks the flange centre: the frame the controller reports and
+        # drives (same convention as the controller-side pose tracking).
+        return self.flange_body_name(side)
 
     def flange_body_name(self, side: str) -> str:
         return f"{side}_arm_flange_link"
@@ -128,7 +128,7 @@ class CVTECArmD3Revo3Spec:
     def ee_flange_offset(self, side: str) -> np.ndarray:
         """Flange-frame vector from ``flange_body_name`` to ``ee_body_name``."""
         del side
-        return np.asarray(HAND_MOUNT_OFFSET, dtype=np.float64)
+        return np.zeros(3, dtype=np.float64)
 
     def arm_home_qpos(self, side: str) -> np.ndarray:
         return np.asarray(ARM_HOME_QPOS[side], dtype=np.float64)

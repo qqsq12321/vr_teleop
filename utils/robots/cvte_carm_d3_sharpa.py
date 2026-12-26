@@ -96,9 +96,9 @@ class CVTECArmD3SharpaSpec:
         return tuple(f"{side}_{suffix}" for suffix in self.hand_joint_suffixes)
 
     def ee_body_name(self, side: str) -> str:
-        # The hand's own wrist: the point the VR wrist pose is mapped onto, so
-        # a twist rotates the palm instead of swinging it around the far flange.
-        return f"{side}_hand_wrist"
+        # IK tracks the flange centre: the frame the controller reports and
+        # drives (same convention as the controller-side pose tracking).
+        return self.flange_body_name(side)
 
     def flange_body_name(self, side: str) -> str:
         return f"{side}_arm_flange_link"
@@ -106,7 +106,7 @@ class CVTECArmD3SharpaSpec:
     def ee_flange_offset(self, side: str) -> np.ndarray:
         """Flange-frame vector from ``flange_body_name`` to ``ee_body_name``."""
         del side
-        return np.asarray(HAND_WRIST_OFFSET, dtype=np.float64)
+        return np.zeros(3, dtype=np.float64)
 
     def arm_home_qpos(self, side: str) -> np.ndarray:
         del side

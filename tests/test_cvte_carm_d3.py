@@ -123,14 +123,22 @@ def test_home_pose_points_both_grippers_forward(model: mujoco.MjModel, spec: CVT
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
-def test_ik_end_effector_sits_at_the_grasp_centre(model, spec, side):
-    """A gripper's IK frame is between its jaws, not on the flange behind them."""
+def test_ik_end_effector_is_the_flange_centre(model, spec, side):
+    """IK tracks the flange centre, the frame the controller reports and drives."""
     suffix = side.upper()
-    assert spec.ee_body_name(side) == f"gripper_tcp-{suffix}"
     assert spec.flange_body_name(side) == f"link8-{suffix}"
+    assert spec.ee_body_name(side) == f"link8-{suffix}"
+    assert spec.ee_body_name(side) == spec.flange_body_name(side)
+    np.testing.assert_allclose(spec.ee_flange_offset(side), np.zeros(3), atol=1e-12)
+    _object_id(model, mujoco.mjtObj.mjOBJ_BODY, spec.ee_body_name(side))
 
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_grasp_centre_frame_stays_in_the_scene(model, spec, side):
+    """The ``gripper_tcp-*`` frame is still built at the jaws' mid-point."""
+    suffix = side.upper()
     data = _home_data(model)
-    tcp_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, spec.ee_body_name(side))
+    tcp_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, f"gripper_tcp-{suffix}")
     base_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, f"gripper_base-{suffix}")
     flange_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, f"link8-{suffix}")
 
@@ -142,10 +150,7 @@ def test_ik_end_effector_sits_at_the_grasp_centre(model, spec, side):
     )
     offset = data.xmat[flange_id].reshape(3, 3).T @ (data.xpos[tcp_id] - data.xpos[flange_id])
     np.testing.assert_allclose(offset, GRIPPER_TCP_OFFSET, atol=1e-9)
-    np.testing.assert_allclose(spec.ee_flange_offset(side), GRIPPER_TCP_OFFSET, atol=1e-12)
 
-    # Mid-way along the flat inner pads, so a VR wrist twist pivots where the
-    # grasped object sits (~127 mm ahead of the flange) instead of at the flange.
     pad_z = _pad_extent_z(model, data, side)
     assert pad_z[0] < offset[2] < pad_z[1]
     assert offset[2] == pytest.approx(0.5 * (pad_z[0] + pad_z[1]), abs=1e-3)
@@ -244,36 +249,31 @@ def test_cvte_gripper_never_loads_a_retarget_config(spec: CVTECArmD3Spec) -> Non
         assert teleop_sim._resolve_hand_config(args, spec, side) is None
 
 
-def test_pose_mode_anchors_and_commands_the_grasp_centre(model, spec) -> None:
-    """The SDK reports and drives the flange, but the hand maps onto the jaws.
-
-    Anchoring on the reported flange pose must put the tracker target on the
-    grasp point, and the pose sent back must be the flange that preserves it.
-    """
+def test_pose_mode_anchors_and_commands_the_flange_centre(model, spec) -> None:
+    """The SDK reports and drives the flange, and so does the IK end effector."""
     data = _home_data(model)
     controller = _arm_controller(model, data, spec, "left")
     flange_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, spec.flange_body_name("left"))
-    tcp_id = _object_id(model, mujoco.mjtObj.mjOBJ_BODY, spec.ee_body_name("left"))
     flange_pos = data.xpos[flange_id].copy()
     flange_quat = np.asarray(matrix_to_quaternion(data.xmat[flange_id].reshape(3, 3)))
 
     controller.reset_pose_baseline_from_flange(flange_pos, flange_quat)
-    np.testing.assert_allclose(controller.tracker.target_position, data.xpos[tcp_id], atol=1e-9)
+    np.testing.assert_allclose(controller.tracker.target_position, flange_pos, atol=1e-9)
     np.testing.assert_allclose(controller.tracker.target_quaternion, flange_quat, atol=1e-12)
 
     cmd_pos, cmd_quat = controller.cmd_flange_pose()
     np.testing.assert_allclose(cmd_pos, flange_pos, atol=1e-9)
     np.testing.assert_allclose(cmd_quat, flange_quat, atol=1e-12)
     np.testing.assert_allclose(
-        controller.ee_pose_from_flange(cmd_pos, cmd_quat), data.xpos[tcp_id], atol=1e-9
+        controller.ee_pose_from_flange(cmd_pos, cmd_quat), flange_pos, atol=1e-9
     )
 
-    # A 90 deg commanded wrist twist about the flange's own axis keeps the grasp
-    # point fixed, which is the whole reason for tracking it.
+    # A 90 deg commanded wrist twist about the flange's own axis keeps the
+    # flange centre fixed.
     half = np.cos(np.pi / 4.0), np.sin(np.pi / 4.0)
     axis = data.xmat[flange_id].reshape(3, 3)[:, 2]
     twist = np.array([axis[0] * half[1], axis[1] * half[1], axis[2] * half[1], half[0]])
-    controller.cmd_quat = twist  # rotate about the tool axis through the flange centre
+    controller.cmd_quat = twist
     twisted_pos, twisted_quat = controller.cmd_flange_pose()
     moved = np.linalg.norm(
         controller.ee_pose_from_flange(twisted_pos, twisted_quat) - controller.ee_pose_from_flange(flange_pos, flange_quat)
